@@ -24,8 +24,30 @@ def peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
 
+def _safety(dec, months):
+    """Never FAIL on a shaky read. A FAIL needs numbers that tie to the printed balances; an implausibly low business average,
+    or an AI-read month that does not reconcile, goes to a person (REVIEW). Business rules in rules.py are unchanged."""
+    if dec.status != "FAIL":
+        return dec
+    req = set(dec.detail.get("months_found", []))
+    used = [m for m in months if m.month in req]
+    shaky = [m for m in used if "read by AI reader" in m.notes and m.confidence < 0.9]
+    avg = dec.detail.get("avg_monthly_deposits")
+    reason = None
+    if shaky:
+        reason = "AI-read numbers did not reconcile with the printed balances"
+    elif dec.outcome == "DNQ_LOW_REV" and avg is not None and avg < 1000:
+        reason = f"average ${avg:,.0f} looks implausibly low for a business"
+    elif dec.outcome == "DNQ_PERSONAL_BANK" and avg is not None and avg < 1000:
+        reason = "very low numbers; account type not reliable"
+    if reason:
+        d = dict(dec.detail); d["would_have_been"] = dec.outcome
+        return type(dec)("REVIEW", "REVIEW", f"Needs a person: {reason}.", detail=d)
+    return dec
+
+
 def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_name: str = "", dba: str = "",
-             owner_name: str = "", today: dt.date | None = None, test: bool = False) -> dict:
+             owner_name: str = "", today: dt.date | None = None, test: bool = False, debug: bool = False) -> dict:
     t0 = time.time()
     today = today or dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).date()
     from .rules import norm_name
@@ -35,6 +57,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
     try:
         months, notes, unreadable, found, usage = scan_files(files, names, OCR)
         dec = decide(months, today, names, unreadable, found)
+        dec = _safety(dec, months)
     except Exception as e:  # never raise to the site: fall back to REVIEW
         return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
                 "error": type(e).__name__, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
@@ -49,5 +72,5 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         "missing_items": dec.missing_items, "missing_items_text": ", ".join(dec.missing_items), **dec.detail,
         "dba_check": dec.detail.get("business_name_match"), "months": rows, "file_notes": notes, "unreadable_files": unreadable,
         "ocr_available": OCR is not None, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
-        "version": VERSION, "is_test": test, "window_today": today.isoformat(), "ai_usage": usage,
+        "version": VERSION, "is_test": test, "window_today": today.isoformat(), "ai_usage": (usage if debug or not usage else {k: v for k, v in usage.items() if k not in ("raw", "files")}),
     }

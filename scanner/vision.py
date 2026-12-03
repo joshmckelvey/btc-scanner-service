@@ -24,13 +24,18 @@ PROMPT = (
     "\"bank\":\"bank name as printed\",\"account_names\":[\"every account holder / business / DBA name printed\"],"
     "\"account_type\":\"business|personal|unclear\",\"last4\":\"\","
     "\"beginning_balance\":number|null,\"ending_balance\":number|null,"
-    "\"total_deposits\":number|null,\"total_withdrawals\":number|null,"
+    "\"printed_total_deposits\":number|null,\"printed_total_withdrawals\":number|null,"
+    "\"credit_amounts\":[number],\"debit_amounts\":[number],"
     "\"negative_balance_days\":integer|null,\"negative_basis\":\"printed_daily|running_balance|none_seen|unknown\"}]}. "
-    "total_deposits = ALL money in for the period (deposits + credits + transfers in) as the bank prints it; if it prints "
-    "several credit totals add them; never invent. account_type is business only if the account itself is a business/commercial account "
-    "(business name on it, 'Business Checking', LLC/Inc holder), personal otherwise. negative_balance_days = number of days whose ending "
-    "balance was below zero, only if a daily or running balance is printed (negative_basis says which); if the balance never goes below 0 "
-    "in the printed balances use 0 with basis running_balance or printed_daily; if you cannot tell use null and unknown. "
+    "printed_total_deposits = the exact total money-in figure the bank PRINTS in its summary (Total Deposits / Deposits and other credits / "
+    "Credits this period / Total Electronic Deposits etc.); if it prints several credit totals (e.g. deposits and electronic credits) add only those "
+    "printed totals; null if no total is printed. printed_total_withdrawals likewise for money out. "
+    "credit_amounts = EVERY individual deposit/credit/transfer-in line of the period as a positive number, copied exactly, none skipped, "
+    "none invented, no totals or balances. debit_amounts = every individual debit/withdrawal/check/fee line, positive numbers. "
+    "Do not do any arithmetic yourself. account_type: 'business' if ANY business or trade name, LLC/Inc/Corp, DBA, or a product named Business/Commercial "
+    "appears on the account; 'personal' only if only an individual's name and a personal/consumer product appear; otherwise 'unclear'. "
+    "negative_balance_days = number of days whose ending balance was below zero, only if a daily or running balance is printed "
+    "(negative_basis says which); if the printed balances never go below 0 use 0; if you cannot tell use null and unknown. "
     "Use null for anything not printed. One entry per statement period. No commentary."
 )
 
@@ -107,16 +112,29 @@ def _to_months(data: dict, name_candidates: list[str], src: str) -> list[MonthRe
         if not 20 <= (b - a).days + 1 <= 35:
             continue
         mid = a + (b - a) / 2
-        dep = s.get("total_deposits")
-        dep = float(dep) if isinstance(dep, (int, float)) else None
-        bb, eb, wd = (s.get(k) for k in ("beginning_balance", "ending_balance", "total_withdrawals"))
+        num = lambda x: float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+        bb, eb = num(s.get("beginning_balance")), num(s.get("ending_balance"))
+        pd_, pw = num(s.get("printed_total_deposits")), num(s.get("printed_total_withdrawals"))
+        cr = [abs(x) for x in (s.get("credit_amounts") or []) if isinstance(x, (int, float))]
+        db = [abs(x) for x in (s.get("debit_amounts") or []) if isinstance(x, (int, float))]
+        sum_cr = round(sum(cr), 2) if cr else None
+        wd = pw if pw is not None else (round(sum(db), 2) if db else None)
         notes = ["read by AI reader"]
-        conf = 0.8 if dep is not None else 0.0
-        if dep is not None and all(isinstance(x, (int, float)) for x in (bb, eb, wd)):
-            if abs(bb + dep - wd - eb) <= max(5.0, 0.005 * abs(eb)):
-                conf = 0.92
-            else:
-                conf = 0.6; notes.append("AI numbers do not tie to balances; needs a person")
+
+        def ties(dv):
+            return dv is not None and None not in (bb, eb, wd) and abs(bb + dv - wd - eb) <= max(5.0, 0.005 * abs(eb))
+        # code does the arithmetic, never the model. Prefer the bank's printed total, else the sum of listed credits, whichever ties to balances.
+        if ties(pd_):
+            dep, conf = pd_, 0.92
+            if sum_cr is not None and abs(sum_cr - pd_) > 1:
+                notes.append("printed total used; listed credits sum differs")
+        elif ties(sum_cr):
+            dep, conf = sum_cr, 0.92; notes.append("deposits summed from listed credits (ties to balances)")
+        else:
+            dep = pd_ if pd_ is not None else sum_cr
+            conf = 0.6 if dep is not None else 0.0
+            if dep is not None:
+                notes.append("AI numbers do not tie to balances; needs a person")
         basis = s.get("negative_basis", "unknown")
         nd = s.get("negative_balance_days")
         nd = int(nd) if isinstance(nd, (int, float)) else None
@@ -149,6 +167,7 @@ def read_files(files: list[tuple[str, bytes]], name_candidates: list[str], call=
         if parts:
             jobs.append((name, parts))
     tin = tout = 0
+    raw: list[dict] = []
     months: list[MonthResult] = []
 
     def run(j):
@@ -162,7 +181,9 @@ def read_files(files: list[tuple[str, bytes]], name_candidates: list[str], call=
                 notes.append(f"{name}: AI reader failed ({err})"); continue
             d, i, o = res
             tin += i; tout += o
+            raw.append({"file": name, "model_json": d})
             months += _to_months(d, name_candidates, name)
     pi = float(os.environ.get("VISION_PRICE_IN", PRICE_IN)); po = float(os.environ.get("VISION_PRICE_OUT", PRICE_OUT))
-    usage = {"model": MODEL(), "input_tokens": tin, "output_tokens": tout, "cost_usd": round(tin / 1e6 * pi + tout / 1e6 * po, 5)}
+    usage = {"model": MODEL(), "input_tokens": tin, "output_tokens": tout, "cost_usd": round(tin / 1e6 * pi + tout / 1e6 * po, 5), "raw": raw,
+             "files": [{"file": n, "parts": [(p["type"], len(p.get("text", ""))) for p in ps]} for n, ps in jobs]}
     return months, notes, usage

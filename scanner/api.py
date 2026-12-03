@@ -116,11 +116,11 @@ def poll(job_id: str, x_api_key: str = Header("")):
 
 @app.post("/scan/sync")
 async def scan_sync(files: list[UploadFile] = File(...), application_id: str = Form(""), business_name: str = Form(""), dba: str = Form(""),
-                    owner_name: str = Form(""), today: str = Form(""), is_test: bool = Form(False), x_api_key: str = Header("")):
+                    owner_name: str = Form(""), today: str = Form(""), is_test: bool = Form(False), debug: bool = Form(False), x_api_key: str = Header("")):
     _auth(x_api_key)
     blobs = await _read(files)
     loop = asyncio.get_running_loop()
     try:
-        return await asyncio.wait_for(loop.run_in_executor(_pool, lambda: run_scan(blobs, *_kw(application_id, business_name, dba, owner_name, today, is_test))), SCAN_TIMEOUT_S)
+        return await asyncio.wait_for(loop.run_in_executor(_pool, lambda: run_scan(blobs, *_kw(application_id, business_name, dba, owner_name, today, is_test), debug=debug)), SCAN_TIMEOUT_S)
     except asyncio.TimeoutError:
         return _timeout_result(application_id, is_test)
