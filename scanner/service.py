@@ -46,6 +46,34 @@ def _safety(dec, months):
     return dec
 
 
+
+def _month_span(yms):
+    """Format YYYY-MM list as 'June-September 2026' or 'June 2026, August 2026'."""
+    if not yms:
+        return ""
+    ys = sorted(set(yms))
+    def lab(ym, with_year=True):
+        y, m = ym.split("-")
+        name = dt.date(int(y), int(m), 1).strftime("%B")
+        return f"{name} {y}" if with_year else name
+    # one contiguous run, same year -> June-September 2026; two items -> June and July 2026
+    contig, y0 = True, ys[0][:4]
+    for i in range(1, len(ys)):
+        y, m = map(int, ys[i].split("-"))
+        py, pm = map(int, ys[i-1].split("-"))
+        if (y, m) != (py + (pm == 12), 1 if pm == 12 else pm + 1) or str(y) != y0:
+            contig = False
+            break
+    if len(ys) == 1:
+        return lab(ys[0])
+    if contig and all(ym.startswith(y0) for ym in ys):
+        a, b = lab(ys[0], False), lab(ys[-1])
+        return f"{a}-{b}" if len(ys) > 2 else f"{a} and {b}"
+    if len(ys) == 2:
+        return lab(ys[0]) + " and " + lab(ys[1])
+    return ", ".join(lab(ym) for ym in ys[:-1]) + " and " + lab(ys[-1])
+
+
 def next_screen(dec, notes=()):
     """Which screen Manus should show the merchant, with a personalized plain-language message."""
     o = dec.outcome
@@ -57,21 +85,20 @@ def next_screen(dec, notes=()):
         note = (" Note: the " + ", ".join(month_label(m) for m in miss) + " statement was not included, which is fine.") if miss else ""
         return "pass", "Thank you, your bank statements look good." + note + " Your application is moving to review."
     if o == "MISSING_ITEMS":
-        found = d.get("months_found", [])
-        have = (" We received " + ", ".join(month_label(m) for m in found) + ".") if found else ""
-        return "missing_months", ("To continue we still need your " + ", ".join(month_label(m) for m in miss) + " bank statement"
-                                  + ("s" if len(miss) > 1 else "") + "." + have
-                                  + ((" We couldn't read " + ", ".join(dict.fromkeys(bad)) + " as a bank statement.") if bad else "")
-                                  + " Please upload them to continue.")
+        uploaded = d.get("months_uploaded") or d.get("months_found") or []
+        you = f"You uploaded {_month_span(uploaded)}. " if uploaded else ""
+        need = f"We still need {_month_span(miss)}."
+        badn = (" We couldn't read " + ", ".join(dict.fromkeys(bad)) + " as a bank statement.") if bad else ""
+        return "missing_months", you + need + badn + " Please upload them to continue."
     if o == "DNQ_PERSONAL_BANK":
-        return "not_business", ("Thank you for applying. These statements are from a personal bank account with no business name or DBA on it, "
-                                "and we can only fund businesses with a business account. We aren't able to move forward, and we won't contact you further.")
+        return "not_business", ("Unfortunately, we can't help you right now. These statements are from a personal bank account "
+                                "with no business name or DBA on it, and we can only fund a business account.")
     if o == "DNQ_LOW_REV":
-        return "under_5k", (f"Thank you for applying. Your average monthly deposits over these statements are about ${d.get('avg_monthly_deposits', 0):,.0f}, "
-                            "which is under our $5,000 minimum. We aren't able to move forward, and we won't contact you further.")
+        return "under_5k", "Unfortunately, we can't help you right now. Our minimum for business financing is $5,000 in monthly revenue."
     if o == "DNQ_NEG_DAYS":
-        return "negative_days", (f"Thank you for applying. These statements show {d.get('negative_days_total')} days with a negative balance, "
-                                 "and our limit is under 10. We aren't able to move forward, and we won't contact you further.")
+        n = d.get("negative_days_total")
+        return "negative_days", (f"Unfortunately, we can't help you right now. These statements show {n} days with a negative balance, "
+                                 "and our limit is under 10.")
     if not d.get("months_found") or dec.message.startswith("Could not read"):
         which = (" These file(s) could not be read: " + ", ".join(dict.fromkeys(bad)) + ".") if bad else ""
         return "unreadable", ("We couldn't read this as a bank statement." + which +
@@ -90,6 +117,8 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
     try:
         months, notes, unreadable, found, usage = scan_files(files, names, OCR)
         dec = decide(months, today, names, unreadable, found)
+        uploaded = sorted({m.month for m in months if m.gross_deposits is not None and m.confidence >= 0.6})
+        dec.detail["months_uploaded"] = uploaded
         dec = _safety(dec, months)
     except Exception as e:  # never raise to the site: fall back to REVIEW
         return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
