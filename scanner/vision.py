@@ -70,7 +70,7 @@ def _parts_for_pdf(name: str, data: bytes, notes: list[str]) -> list[dict]:
         else:
             if text_buf:
                 parts.append({"type": "text", "text": "\n".join(text_buf)}); text_buf = []
-            pix = pg.get_pixmap(dpi=130)
+            pix = pg.get_pixmap(dpi=170)
             parts.append({"type": "text", "text": f"--- page {i+1} (image) ---"})
             parts.append(_img_part(pix.tobytes("jpeg"), "image/jpeg"))
     if text_buf:

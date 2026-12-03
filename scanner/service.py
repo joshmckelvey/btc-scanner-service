@@ -46,6 +46,26 @@ def _safety(dec, months):
     return dec
 
 
+def next_screen(dec):
+    """Which screen Manus should show the merchant, with plain-language text."""
+    o = dec.outcome
+    miss = dec.detail.get("months_missing", [])
+    if o == "PASS":
+        note = (" (we noticed " + ", ".join(month_label(m) for m in miss) + " was not included, which is fine)") if miss else ""
+        return "pass", "Thank you, your statements look good" + note + ". Your application is moving to review."
+    if o == "MISSING_ITEMS":
+        return "missing_months", "We still need: " + ", ".join(month_label(m) + " statement" for m in miss) + ". Please upload them to continue."
+    if o == "DNQ_PERSONAL_BANK":
+        return "not_business", "These look like personal account statements. Please upload statements from your business bank account (or one showing your business name or DBA)."
+    if o == "DNQ_LOW_REV":
+        return "under_5k", "Based on these statements, average monthly deposits are under our $5,000 minimum, so we cannot move forward right now."
+    if o == "DNQ_NEG_DAYS":
+        return "negative_days", "Based on these statements, the account shows too many negative-balance days for us to move forward right now."
+    if not dec.detail.get("months_found") or dec.message.startswith("Could not read"):
+        return "unreadable", "We couldn't read this as a bank statement. Please upload your business bank statements as PDFs or clear photos."
+    return "review", "Thank you, we received your documents. A team member will review them and follow up."
+
+
 def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_name: str = "", dba: str = "",
              owner_name: str = "", today: dt.date | None = None, test: bool = False, debug: bool = False) -> dict:
     t0 = time.time()
@@ -62,6 +82,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
                 "error": type(e).__name__, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
                 "version": VERSION, "is_test": test}
+    screen, screen_msg = next_screen(dec)
     rows = []
     for m in sorted(months, key=lambda r: (r.month, -r.confidence)):
         rows.append({"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits, "deposit_count": m.deposit_count,
@@ -69,6 +90,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
                      "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes})
     return {
         "application_id": application_id, "status": dec.status, "outcome": dec.outcome, "message": dec.message,
+        "next_screen": screen, "screen_message": screen_msg,
         "missing_items": dec.missing_items, "missing_items_text": ", ".join(dec.missing_items), **dec.detail,
         "dba_check": dec.detail.get("business_name_match"), "months": rows, "file_notes": notes, "unreadable_files": unreadable,
         "ocr_available": OCR is not None, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
