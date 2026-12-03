@@ -182,7 +182,10 @@ def read_files(files: list[tuple[str, bytes]], name_candidates: list[str], call=
             d, i, o = res
             tin += i; tout += o
             raw.append({"file": name, "model_json": d})
-            months += _to_months(d, name_candidates, name)
+            got = _to_months(d, name_candidates, name)
+            months += got
+            if not got:
+                notes.append(f"{name}: not read as a bank statement")
     pi = float(os.environ.get("VISION_PRICE_IN", PRICE_IN)); po = float(os.environ.get("VISION_PRICE_OUT", PRICE_OUT))
     usage = {"model": MODEL(), "input_tokens": tin, "output_tokens": tout, "cost_usd": round(tin / 1e6 * pi + tout / 1e6 * po, 5), "raw": raw,
              "files": [{"file": n, "parts": [(p["type"], len(p.get("text", ""))) for p in ps]} for n, ps in jobs]}
