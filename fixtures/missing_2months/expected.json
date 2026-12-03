@@ -1,0 +1,21 @@
+{
+ "months": {
+  "2026-07": {
+   "deposits": 19800.01,
+   "neg_days": 0
+  },
+  "2026-08": {
+   "deposits": 21400.0,
+   "neg_days": 0
+  },
+  "2026-09": {
+   "deposits": 17600.0,
+   "neg_days": 0
+  },
+  "2026-10": {
+   "deposits": 23099.98,
+   "neg_days": 0
+  }
+ },
+ "expect": "MISSING_ITEMS"
+}

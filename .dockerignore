@@ -1,0 +1,6 @@
+.venv
+.local
+tests
+fixtures
+*.log
+__pycache__

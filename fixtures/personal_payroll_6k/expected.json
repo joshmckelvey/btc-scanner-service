@@ -1,0 +1,21 @@
+{
+ "months": {
+  "2026-07": {
+   "deposits": 6100.0,
+   "neg_days": 0
+  },
+  "2026-08": {
+   "deposits": 5900.0,
+   "neg_days": 0
+  },
+  "2026-09": {
+   "deposits": 6299.99,
+   "neg_days": 0
+  },
+  "2026-10": {
+   "deposits": 6000.0,
+   "neg_days": 0
+  }
+ },
+ "expect": "DNQ_PERSONAL_BANK"
+}

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: btc-statement-scanner
+    runtime: docker
+    plan: starter       # $7/mo, 512 MB
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: SCANNER_API_KEY
+        sync: false         # Josh or ops pastes a long random value in the Render dashboard
+      - key: NEG_UNKNOWN_POLICY
+        value: review
+      # optional, off by default. Only if Josh approves an LLM key for odd statement layouts:
+      # - key: LLM_API_KEY
+      #   sync: false

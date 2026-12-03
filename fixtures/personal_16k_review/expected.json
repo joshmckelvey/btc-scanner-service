@@ -1,0 +1,21 @@
+{
+ "months": {
+  "2026-07": {
+   "deposits": 16099.99,
+   "neg_days": 0
+  },
+  "2026-08": {
+   "deposits": 5199.99,
+   "neg_days": 0
+  },
+  "2026-09": {
+   "deposits": 5100.01,
+   "neg_days": 0
+  },
+  "2026-10": {
+   "deposits": 5299.99,
+   "neg_days": 0
+  }
+ },
+ "expect": "REVIEW"
+}
