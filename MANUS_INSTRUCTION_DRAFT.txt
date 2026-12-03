@@ -1,0 +1,8 @@
+Josh's order. Do not touch anything else. Smallest change only. The scanner result is HIDDEN from applicants.
+
+1) Every applicant sees only the neutral "Your documents have been received" screen after upload, exactly like a normal full pack. No Analyzing screen, no confetti, no decline screen, no missing-items screen, no pass/fail/review wording. Turn the on-site scan screens off (setting, not a rebuild). Do not delete anything.
+2) After the signed pack is saved and accepted, the site sends the uploaded files in the BACKGROUND to https://btc-statement-scanner.onrender.com/scan (server to server, multipart: files, application_id, business_name, dba if any, owner_name, today as YYYY-MM-DD ET, is_test true for BTC Test) with header x-api-key = SCANNER_API_KEY (secret in site settings, never in the browser). 60 second timeout, one retry. This must never delay or block the applicant, the save, the resume link or the existing Orange/Black hooks.
+3) Save the JSON verdict on the application record (status, outcome, message, avg_monthly_deposits, months_found, months_missing, negative_days_total, account_type, dba_check) and show it on the applicant page for us only. Do not send it to the applicant. Do not change what goes to GHL, Salesforce or Zapier today. Do not fire or hold any Meta event because of it (SubmitApplication stays exactly as it is now).
+4) If the call fails, times out or returns anything unexpected, just store scan_error and carry on. Nothing changes for the applicant.
+5) BTC Test records still send no Meta events and no hooks. Nothing on /apply/red.
+6) Test on one flagged BTC Test record only, then reply with build id and ET time. No long test suite.

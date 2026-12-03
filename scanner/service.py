@@ -33,7 +33,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
     # a "business name" that is just the owner's own name proves nothing about a personal account
     names = [n for n in (business_name, dba) if n and n.strip() and norm_name(n) != own]
     try:
-        months, notes, unreadable, found = scan_files(files, names, OCR)
+        months, notes, unreadable, found, usage = scan_files(files, names, OCR)
         dec = decide(months, today, names, unreadable, found)
     except Exception as e:  # never raise to the site: fall back to REVIEW
         return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
@@ -49,5 +49,5 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         "missing_items": dec.missing_items, "missing_items_text": ", ".join(dec.missing_items), **dec.detail,
         "dba_check": dec.detail.get("business_name_match"), "months": rows, "file_notes": notes, "unreadable_files": unreadable,
         "ocr_available": OCR is not None, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
-        "version": VERSION, "is_test": test, "window_today": today.isoformat(),
+        "version": VERSION, "is_test": test, "window_today": today.isoformat(), "ai_usage": usage,
     }

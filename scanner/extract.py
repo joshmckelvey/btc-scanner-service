@@ -439,6 +439,9 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
 
 
 def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_fn=None):
+    from . import vision
+    if vision.enabled():
+        ocr_fn = None  # the AI reader handles scans/photos; no slow local OCR
     budget = [MAX_PAGES_TOTAL]
     pages: list[PageText] = []
     notes: list[str] = []
@@ -468,4 +471,17 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 notes.append("LLM fallback used")
         except Exception:
             notes.append("LLM fallback failed")
-    return results, notes, unreadable, bool(sts) or bool(results)
+    usage = None
+    from . import vision
+    if vision.enabled():
+        strong = {r.month for r in results if r.gross_deposits is not None and r.confidence >= 0.9}
+        if len(strong) < 4:  # parser could not fully read the pack: ask the AI reader, parser stays as cross-check
+            vm, vn, usage = vision.read_files(files, name_candidates)
+            notes += vn
+            for m in vm:
+                if m.month in strong:
+                    continue  # strong parser read wins
+                results.append(m)
+            if vm:
+                unreadable = 0
+    return results, notes, unreadable, bool(sts) or bool(results), usage
