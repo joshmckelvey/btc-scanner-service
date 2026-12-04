@@ -139,7 +139,7 @@ def main():
     build_case("pass_wells", "wells", "pass", 3, expect="PASS", dep=(15500, 16800, 17900, 15200), bank="WELLS EXAMPLE BANK", product="Business Choice Checking", ndep=(10, 14), nwd=(10, 14))
     build_case("pass_cu", "cu", "pass", 4, expect="PASS", dep=(12100, 9800, 14300, 11200), bank="EXAMPLE FEDERAL CREDIT UNION", product="Business Checking Account", ndep=(8, 12), nwd=(9, 13))
     build_case("pass_combined", "chase", "pass", 5, expect="PASS", combine=True, **biz)
-    build_case("pass_3months", "chase", "pass", 6, expect="PASS", pick=[0, 2, 3], **biz)
+    build_case("pass_3months", "chase", "missing_middle", 6, expect="MISSING_ITEMS", pick=[0, 2, 3], **biz)
     build_case("missing_2months", "chase", "pass", 7, expect="MISSING_ITEMS", pick=[1, 3], **biz)
     build_case("personal_low", "chase", "dnq", 8, expect="DNQ_PERSONAL_BANK", dep=(1900, 2400, 1600, 2100), begin=1500, bank="FIRST HARBOR BANK",
                product="Total Checking", holders=("JANE Q TESTER", "100 MAIN ST", "MIAMI FL 33101"), ndep=(5, 7), nwd=(6, 9))

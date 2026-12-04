@@ -1,47 +1,46 @@
-"""Josh's screening rules. Pure functions, no I/O. Everything here is unit tested."""
+"""Josh's screening rules. Pure functions, no I/O."""
 from __future__ import annotations
 import datetime as dt
-import os
+import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-MIN_AVG_DEPOSITS = 5000.0       # under this average = DNQ low rev
-NEG_DAYS_FAIL = 10              # this many negative days (total across the months) = DNQ
-MIN_MONTHS_PRESENT = 3          # one missing month is OK
-SAFETY_GROSS_ANY_MONTH = 15000.0  # a month at/above this can never be DNQ low rev / personal
-NEG_UNKNOWN_POLICY = os.environ.get("NEG_UNKNOWN_POLICY", "review")  # review | pass
+MIN_AVG_DEPOSITS = 5000.0
+NEG_DAYS_FAIL = 10
+MIN_MONTHS_PRESENT = 3  # ONLY the oldest of four may be absent
+SAFETY_GROSS_ANY_MONTH = 15000.0
+
+
+def _window(year: int, month: int, grace: bool) -> list[str]:
+    anchor = year * 12 + month - 1 - int(grace)
+    return [f"{(anchor-k)//12:04d}-{(anchor-k)%12+1:02d}" for k in (4, 3, 2, 1)]
 
 
 def required_months(today: dt.date) -> list[str]:
-    """Last 4 full calendar months. The window rolls on the 3rd and is held all month.
-    Dec 2 -> Jul..Oct. Dec 3 -> Aug..Nov."""
-    y, m = today.year, today.month
-    if today.day < 3:  # still on last month's window
-        m -= 1
-        if m == 0:
-            y, m = y - 1, 12
-    out = []
-    for k in range(4, 0, -1):  # 4 months ending the month before (y, m)
-        yy, mm = y, m - k
-        while mm <= 0:
-            yy -= 1
-            mm += 12
-        out.append(f"{yy:04d}-{mm:02d}")
-    return out
+    """ET calendar date: grace through the 5th inclusive; advance on the 6th."""
+    return _window(today.year, today.month, today.day <= 5)
+
+
+def accepted_windows(today: dt.date) -> list[list[str]]:
+    old = required_months(today)
+    return [old, _window(today.year, today.month, False)] if today.day <= 5 else [old]
+
+
+def select_window(found: list[str], today: dt.date) -> list[str]:
+    # Same deterministic coverage selection used by the live site's shared policy.
+    return min(accepted_windows(today), key=lambda window: sum(m not in found for m in window))
 
 
 _SUFFIX = re.compile(r"\b(llc|l l c|inc|incorporated|corp|corporation|co|company|ltd|lp|llp|pllc|pc|the|dba|d b a)\b")
 
 
 def norm_name(s: str) -> str:
-    s = (s or "").lower()
-    s = re.sub(r"[^a-z0-9 ]+", " ", s)
-    s = _SUFFIX.sub(" ", s)
-    return " ".join(s.split())
+    s = re.sub(r"[^a-z0-9 ]+", " ", (s or "").lower())
+    return " ".join(_SUFFIX.sub(" ", s).split())
 
 
 def name_match(candidates: list[str], text: str) -> str:
-    """yes / partial / no : does any applicant business name / DBA show up in the statement text."""
+    """Match applicant names against the caller-supplied ACCOUNT TITLE text only."""
     t = " " + norm_name(text) + " "
     best = "no"
     for c in candidates:
@@ -62,7 +61,7 @@ def name_match(candidates: list[str], text: str) -> str:
 
 @dataclass
 class MonthResult:
-    month: str                      # YYYY-MM
+    month: str
     gross_deposits: float | None
     deposit_count: int | None = None
     negative_days: int | None = None
@@ -71,14 +70,18 @@ class MonthResult:
     bank: str = ""
     last4: str = ""
     holder_text_match: str = "no"
-    account_type: str = "unclear"   # business | personal | unclear
+    account_type: str = "unclear"
     notes: list[str] = field(default_factory=list)
+    period_start: str = ""
+    period_end: str = ""
+    source_file: str = ""
+    financial_reconciled: bool | None = None
 
 
 @dataclass
 class Decision:
-    outcome: str            # PASS | DNQ_PERSONAL_BANK | DNQ_LOW_REV | DNQ_NEG_DAYS | MISSING_ITEMS | REVIEW
-    status: str             # PASS | FAIL | REVIEW  (what the site acts on)
+    outcome: str
+    status: str
     message: str
     missing_items: list[str] = field(default_factory=list)
     detail: dict = field(default_factory=dict)
@@ -89,68 +92,128 @@ def month_label(ym: str) -> str:
     return dt.date(int(y), int(m), 1).strftime("%B %Y")
 
 
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _readable(r: MonthResult) -> bool:
+    return bool(re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", r.month or "")) and _finite(r.gross_deposits) and r.gross_deposits >= 0 and _finite(r.confidence) and r.confidence >= 0.6
+
+
+def _identity(r: MonthResult):
+    return (r.bank.strip().lower(), r.last4, r.period_start, r.period_end)
+
+
+def _same_values(a: MonthResult, b: MonthResult) -> bool:
+    return (abs(a.gross_deposits - b.gross_deposits) < 0.011 and
+            a.account_type == b.account_type and a.holder_text_match == b.holder_text_match and
+            (not (a.negative_days_complete and b.negative_days_complete) or a.negative_days == b.negative_days))
+
+
+def resolve_months(months: list[MonthResult]) -> tuple[dict[str, MonthResult], list[str]]:
+    """Deduplicate evidence, never silently select one of several accounts/periods."""
+    groups = {}
+    for r in months:
+        if _readable(r):
+            groups.setdefault(r.month, []).append(r)
+    by, conflicts = {}, []
+    for month, rows in groups.items():
+        # A proven native read can supersede a weak fallback for the same account/period.
+        rows = sorted(rows, key=lambda r: (r.financial_reconciled is True, r.confidence, r.negative_days_complete), reverse=True)
+        first = rows[0]
+        conflict = any(any(note.startswith("review conflict:") for note in row.notes) for row in rows)
+        for other in rows[1:]:
+            same_account = first.bank.strip().lower() == other.bank.strip().lower() and first.last4 == other.last4
+            same_period = (first.period_start, first.period_end) == (other.period_start, other.period_end)
+            if not same_account or not same_period:
+                conflict = True
+                break
+            if _same_values(first, other):
+                if not _negative_valid(first) and _negative_valid(other) and other.financial_reconciled is True and other.confidence >= 0.9:
+                    first = replace(first, negative_days=other.negative_days, negative_days_complete=True)
+                continue
+            if first.financial_reconciled is True and other.financial_reconciled is not True and other.confidence < 0.9:
+                continue
+            conflict = True
+            break
+        if conflict:
+            conflicts.append(month)
+        else:
+            by[month] = first
+    return by, sorted(conflicts)
+
+
+def _negative_valid(r: MonthResult) -> bool:
+    n = r.negative_days
+    limit = 35
+    if r.period_start and r.period_end:
+        try:
+            limit = (dt.date.fromisoformat(r.period_end) - dt.date.fromisoformat(r.period_start)).days + 1
+        except ValueError:
+            return False
+    return r.negative_days_complete is True and isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= limit
+
+
 def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str],
            unreadable_files: int = 0, any_statement_found: bool = True) -> Decision:
-    req = required_months(today)
-    by = {}
-    for r in months:
-        # keep best-confidence record per month
-        if r.month in req and (r.month not in by or r.confidence > by[r.month].confidence):
-            by[r.month] = r
-    readable = {k: v for k, v in by.items() if v.gross_deposits is not None and v.confidence >= 0.6}
-    missing = [m for m in req if m not in readable]
-    d = {"required_months": req, "months_found": sorted(readable), "months_missing": missing}
+    all_by, conflicts = resolve_months(months)
+    coverage = sorted(set(all_by) | set(conflicts))
+    req = select_window(coverage, today)
+    readable = {m: all_by[m] for m in req if m in all_by}
+    missing = [m for m in req if m not in all_by and m not in conflicts]
+    d = {"required_months": req, "accepted_windows": accepted_windows(today), "months_found": [m for m in req if m in coverage],
+         "months_missing": missing, "avg_monthly_deposits": None, "negative_days_total": None,
+         "negative_days_complete": False, "account_type": None}
+    if any(m in req for m in conflicts):
+        d["conflicting_months"] = [m for m in req if m in conflicts]
+        return Decision("REVIEW", "REVIEW", "Conflicting or multiple account statements need a person to reconcile them.", detail=d)
+    if not any_statement_found or not coverage:
+        return Decision("REVIEW", "REVIEW", "Could not read the uploaded files as bank statements.", detail=d)
 
-    if not any_statement_found or (not readable and not by):
-        return Decision("REVIEW", "REVIEW",
-                        "Could not read the uploaded files as bank statements.", detail=d)
+    if readable:
+        vals = [readable[m].gross_deposits for m in sorted(readable)]
+        avg, peak = sum(vals) / len(vals), max(vals)
+        types = [r.account_type for r in readable.values()]
+        matches = [r.holder_text_match for r in readable.values()]
+        nm = "yes" if "yes" in matches else ("partial" if "partial" in matches else "no")
+        if all(t == "business" for t in types):
+            acct = "business"
+        elif all(t in ("personal", "personal_dba") for t in types):
+            acct = "personal_dba" if all(r.holder_text_match == "yes" for r in readable.values()) else "personal"
+        else:
+            acct = "unclear"
+        complete = all(_negative_valid(r) for r in readable.values())
+        known = sum(r.negative_days for r in readable.values() if _negative_valid(r))
+        d.update(avg_monthly_deposits=round(avg, 2), min_month=round(min(vals), 2), max_month=round(peak, 2),
+                 account_type=acct, business_name_match=nm, negative_days_total=known if complete else None,
+                 negative_days_known_total=known, negative_days_complete=complete)
+
+    # Coverage is independent of financial approval. ONLY the oldest can be optional.
+    if missing and missing != req[:1]:
+        items = [f"{month_label(m)} statement" for m in missing]
+        return Decision("MISSING_ITEMS", "REVIEW", "Missing statements: " + ", ".join(items), missing_items=items, detail=d)
     if len(readable) < MIN_MONTHS_PRESENT:
         items = [f"{month_label(m)} statement" for m in missing]
-        return Decision("MISSING_ITEMS", "REVIEW",
-                        "Missing statements: " + ", ".join(items), missing_items=items, detail=d)
-
-    vals = [readable[m].gross_deposits for m in sorted(readable)]
-    avg = sum(vals) / len(vals)
-    peak = max(vals)
-    d.update(avg_monthly_deposits=round(avg, 2), min_month=round(min(vals), 2), max_month=round(peak, 2))
-
-    # account type across files: any business = business. All personal = personal.
-    types = [readable[m].account_type for m in readable]
-    if "business" in types:
-        acct = "business"
-    elif types and all(t == "personal" for t in types):
-        acct = "personal"
-    else:
-        acct = "unclear"
-    matches = [readable[m].holder_text_match for m in readable]
-    nm = "yes" if "yes" in matches else ("partial" if "partial" in matches else "no")
-    d.update(account_type=acct, business_name_match=nm)
+        return Decision("MISSING_ITEMS", "REVIEW", "Missing statements: " + ", ".join(items), missing_items=items, detail=d)
+    if any(r.financial_reconciled is False or getattr(r, "incomplete", False) or
+           any("incomplete" in note.lower() for note in r.notes) or
+           ("read by AI reader" in r.notes and r.financial_reconciled is not True) for r in readable.values()):
+        return Decision("REVIEW", "REVIEW", "Printed totals could not be reconciled; financial figures need a person.", detail=d)
 
     safety = peak >= SAFETY_GROSS_ANY_MONTH
-    # 1) personal bank with no DBA / business name on it
     if acct == "personal" and nm == "no":
         if safety:
             return Decision("REVIEW", "REVIEW", "Personal-looking account with $15K+ month; needs a person.", detail=d)
         return Decision("DNQ_PERSONAL_BANK", "FAIL", "Personal bank account with no business name or DBA.", detail=d)
-    if acct == "unclear" and nm == "no":
-        return Decision("REVIEW", "REVIEW", "Could not tell if this is a business account.", detail=d)
-
-    # 2) low revenue (gross deposits, deposit sources are never questioned)
+    if acct == "unclear" or (acct == "personal" and nm != "yes"):
+        return Decision("REVIEW", "REVIEW", "Could not confirm the account title as a business account or personal account with DBA.", detail=d)
     if avg < MIN_AVG_DEPOSITS:
         if safety:
             return Decision("REVIEW", "REVIEW", "Low average but one $15K+ month; needs a person.", detail=d)
         return Decision("DNQ_LOW_REV", "FAIL", f"Average monthly deposits ${avg:,.0f} is under $5,000.", detail=d)
-
-    # 3) negative days
-    known = sum(readable[m].negative_days or 0 for m in readable)
-    complete = all(readable[m].negative_days_complete for m in readable)
-    d.update(negative_days_total=known, negative_days_complete=complete)
     if known >= NEG_DAYS_FAIL:
-        return Decision("DNQ_NEG_DAYS", "FAIL", f"{known} negative-balance days (limit is under {NEG_DAYS_FAIL}).", detail=d)
-    if not complete and NEG_UNKNOWN_POLICY == "review":
+        return Decision("DNQ_NEG_DAYS", "FAIL", f"{known} verified negative-balance days (limit is under {NEG_DAYS_FAIL}).", detail=d)
+    if not complete:
         return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)
-
-    msg = "Pass"
-    if missing:
-        msg = "Pass with one month missing: " + ", ".join(month_label(m) for m in missing)
+    msg = "Pass" if not missing else "Pass with only the oldest month missing: " + month_label(missing[0])
     return Decision("PASS", "PASS", msg, detail=d)

@@ -17,5 +17,5 @@
    "neg_days": 0
   }
  },
- "expect": "PASS"
+ "expect": "MISSING_ITEMS"
 }

@@ -3,10 +3,12 @@ import datetime as dt
 import os
 import resource
 import time
+from zoneinfo import ZoneInfo
 
 from . import VERSION
+from .budget import check, remaining, request_budget
 from .extract import scan_files
-from .rules import decide, month_label, required_months
+from .rules import decide, month_label, resolve_months
 
 try:  # optional OCR, present in the Docker image
     import pytesseract
@@ -14,7 +16,12 @@ try:  # optional OCR, present in the Docker image
     import io, shutil
 
     def _ocr(png: bytes) -> str:
-        return pytesseract.image_to_string(Image.open(io.BytesIO(png)))
+        check()
+        with Image.open(io.BytesIO(png)) as image:
+            if image.width * image.height > 16_000_000:
+                raise ValueError("image exceeds safe OCR size")
+            image.thumbnail((2200, 2200))
+            return pytesseract.image_to_string(image, timeout=max(0.1, min(6.0, remaining())))
     OCR = _ocr if shutil.which("tesseract") else None
 except Exception:  # pragma: no cover
     OCR = None
@@ -25,13 +32,13 @@ def peak_rss_mb() -> float:
 
 
 def _safety(dec, months):
-    """Never FAIL on a shaky read. A FAIL needs numbers that tie to the printed balances; an implausibly low business average,
-    or an AI-read month that does not reconcile, goes to a person (REVIEW). Business rules in rules.py are unchanged."""
-    if dec.status != "FAIL":
+    """Neither PASS nor FAIL can be based on weak AI financial evidence."""
+    if dec.status not in ("PASS", "FAIL"):
         return dec
     req = set(dec.detail.get("months_found", []))
-    used = [m for m in months if m.month in req]
-    shaky = [m for m in used if "read by AI reader" in m.notes and m.confidence < 0.9]
+    resolved, _ = resolve_months(months)
+    used = [m for ym, m in resolved.items() if ym in req]
+    shaky = [m for m in used if "read by AI reader" in m.notes and (m.confidence < 0.9 or m.financial_reconciled is not True)]
     avg = dec.detail.get("avg_monthly_deposits")
     reason = None
     if shaky:
@@ -68,7 +75,7 @@ def _month_span(yms):
         return lab(ys[0])
     if contig and all(ym.startswith(y0) for ym in ys):
         a, b = lab(ys[0], False), lab(ys[-1])
-        return f"{a}-{b}" if len(ys) > 2 else f"{a} and {b}"
+        return f"{a}-{b} {y0}" if len(ys) > 2 else f"{a} and {b} {y0}"
     if len(ys) == 2:
         return lab(ys[0]) + " and " + lab(ys[1])
     return ", ".join(lab(ym) for ym in ys[:-1]) + " and " + lab(ys[-1])
@@ -96,9 +103,12 @@ def next_screen(dec, notes=()):
     if o == "DNQ_LOW_REV":
         return "under_5k", "Unfortunately, we can't help you right now. Our minimum for business financing is $5,000 in monthly revenue."
     if o == "DNQ_NEG_DAYS":
-        n = d.get("negative_days_total")
+        n = d.get("negative_days_total") if d.get("negative_days_total") is not None else d.get("negative_days_known_total")
         return "negative_days", (f"Unfortunately, we can't help you right now. These statements show {n} days with a negative balance, "
                                  "and our limit is under 10.")
+    reader_failed = any(any(word in str(note).lower() for word in ("timeout", "deadline", "ocr off", "ocr unavailable", "reader failed")) for note in notes)
+    if reader_failed and not d.get("months_found"):
+        return "review", "Thank you, we received your documents. A team member will review them and follow up."
     if not d.get("months_found") or dec.message.startswith("Could not read"):
         which = (" These file(s) could not be read: " + ", ".join(dict.fromkeys(bad)) + ".") if bad else ""
         return "unreadable", ("We couldn't read this as a bank statement." + which +
@@ -107,29 +117,32 @@ def next_screen(dec, notes=()):
 
 
 def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_name: str = "", dba: str = "",
-             owner_name: str = "", today: dt.date | None = None, test: bool = False, debug: bool = False) -> dict:
+             owner_name: str = "", today: dt.date | None = None, test: bool = False, debug: bool = False,
+             deadline: float | None = None) -> dict:
     t0 = time.time()
-    today = today or dt.datetime.now(dt.timezone(dt.timedelta(hours=-5))).date()
+    today = today or dt.datetime.now(ZoneInfo("America/New_York")).date()
     from .rules import norm_name
     own = norm_name(owner_name)
     # a "business name" that is just the owner's own name proves nothing about a personal account
     names = [n for n in (business_name, dba) if n and n.strip() and norm_name(n) != own]
     try:
-        months, notes, unreadable, found, usage = scan_files(files, names, OCR)
+        with request_budget(120.0, deadline):
+            months, notes, unreadable, found, usage = scan_files(files, names, OCR)
         dec = decide(months, today, names, unreadable, found)
         uploaded = sorted({m.month for m in months if m.gross_deposits is not None and m.confidence >= 0.6})
         dec.detail["months_uploaded"] = uploaded
         dec = _safety(dec, months)
     except Exception as e:  # never raise to the site: fall back to REVIEW
-        return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
-                "error": type(e).__name__, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
-                "version": VERSION, "is_test": test}
+        return review_result(application_id, test, "Scanner error; saved for manual review.", type(e).__name__,
+                             elapsed_ms=int((time.time() - t0) * 1000))
     screen, screen_msg = next_screen(dec, notes)
     rows = []
     for m in sorted(months, key=lambda r: (r.month, -r.confidence)):
         rows.append({"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits, "deposit_count": m.deposit_count,
                      "negative_days": m.negative_days, "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
-                     "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes})
+                     "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes,
+                     "period_start": m.period_start, "period_end": m.period_end, "source_file": m.source_file,
+                     "financial_reconciled": m.financial_reconciled})
     return {
         "application_id": application_id, "status": dec.status, "outcome": dec.outcome, "message": dec.message,
         "next_screen": screen, "screen_message": screen_msg,
@@ -138,3 +151,13 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         "ocr_available": OCR is not None, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
         "version": VERSION, "is_test": test, "window_today": today.isoformat(), "ai_usage": (usage if debug or not usage else {k: v for k, v in usage.items() if k not in ("raw", "files")}),
     }
+
+
+def review_result(application_id: str = "", test: bool = False, message: str = "Scanner error; saved for manual review.",
+                  error: str = "scan_error", **extra) -> dict:
+    """Every recovery path has the same valid, neutral result contract."""
+    return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": message,
+            "next_screen": "review", "screen_message": "Thank you, we received your documents. A team member will review them and follow up.",
+            "error": error, "avg_monthly_deposits": None, "negative_days_total": None, "negative_days_complete": False,
+            "months_found": [], "months_missing": [], "months": [], "account_type": None,
+            "version": VERSION, "is_test": test, **extra}

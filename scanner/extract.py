@@ -2,16 +2,19 @@
 from __future__ import annotations
 import calendar
 import datetime as dt
+import hashlib
 import io
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import warnings
 warnings.filterwarnings("ignore")
 import pymupdf  # noqa: E402
 
 from .rules import MonthResult, name_match  # noqa: E402
+from .budget import check, ScanDeadline  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -37,11 +40,49 @@ def _year(y: str) -> int:
     return y + 2000 if y < 100 else y
 
 
+def statement_header_date(text: str) -> dt.date | None:
+    """A dated page header is evidence of the statement end, not a fee cycle."""
+    m = re.search(rf"\b({MON_RE})\.?\s+(\d{{1,2}}),?\s+(\d{{4}})\s+Page\s+\d+\s+of\s+\d+", text[:1500], re.I)
+    if not m:
+        return None
+    try:
+        return dt.date(int(m[3]), MONTHS[m[1].lower()], int(m[2]))
+    except (ValueError, KeyError):
+        return None
+
+
+def activity_period(text: str) -> tuple[dt.date, dt.date, int] | None:
+    """Wells Fargo prints MM/DD boundaries in its CURRENT activity summary."""
+    h = re.search(r"Statement\s+period\s+activity\s+summary", text, re.I)
+    if not h:
+        return None
+    seg = text[h.end():h.end() + 2500]
+    b = re.search(r"Beginning\s+balance\s+on\s+(\d{1,2})/(\d{1,2})(?![\d/])", seg, re.I)
+    e = re.search(r"Ending\s+balance\s+on\s+(\d{1,2})/(\d{1,2})(?![\d/])", seg, re.I)
+    header = statement_header_date(text)
+    if not (b and e and header) or (int(e[1]), int(e[2])) != (header.month, header.day):
+        return None
+    try:
+        sy = header.year - ((int(b[1]), int(b[2])) > (header.month, header.day))
+        start = dt.date(sy, int(b[1]), int(b[2]))
+    except ValueError:
+        return None
+    if 20 <= (header - start).days + 1 <= 35:
+        return start, header, h.start()
+    return None
+
+
 def find_periods(text: str) -> list[tuple[dt.date, dt.date, int]]:
     """Return (start, end, char_offset) for every statement-period header found."""
+    current = activity_period(text)
+    if current:
+        return [current]
     out = []
     for pi, pat in enumerate(PERIOD_PATTERNS):
         for m in pat.finditer(text):
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if re.search(r"fee\s+period|service\s+fee", text[line_start:m.start()], re.I):
+                continue
             try:
                 g = m.groups()
                 if pi == 0:
@@ -77,6 +118,7 @@ class PageText:
     text: str
     ocr: bool = False
     raw: str = ""
+    layout: str = ""
 
 
 @dataclass
@@ -87,6 +129,28 @@ class Statement:
     text: str
     ocr: bool = False
     raw: str = ""
+    layout: str = ""
+
+
+def positioned_text(page) -> str:
+    """Rebuild rows from word coordinates; right edges retain numeric column identity."""
+    rows: list[list] = []
+    for word in sorted(page.get_text("words"), key=lambda w: (w[1], w[0])):
+        if not rows or abs(word[1] - rows[-1][0][1]) > 2:
+            rows.append([word])
+        else:
+            rows[-1].append(word)
+    lines = []
+    for row in rows:
+        line = ""
+        for w in sorted(row, key=lambda w: w[0]):
+            token = w[4]
+            col = max(0, round(w[2] / 3) - len(token))
+            if line:
+                col = max(col, len(line) + 1)
+            line += " " * max(0, col - len(line)) + token
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def read_pdf_pages(name: str, data: bytes, budget: list[int], ocr_fn=None) -> tuple[list[PageText], list[str]]:
@@ -97,11 +161,17 @@ def read_pdf_pages(name: str, data: bytes, budget: list[int], ocr_fn=None) -> tu
         return [], [f"{name}: not a readable PDF"]
     if doc.needs_pass:
         if not doc.authenticate(""):
+            doc.close()
             return [], [f"{name}: password protected"]
     n = min(doc.page_count, MAX_PAGES_PER_FILE)
     if doc.page_count > MAX_PAGES_PER_FILE:
         notes.append(f"{name}: only first {MAX_PAGES_PER_FILE} pages read")
     for i in range(n):
+        try:
+            check()
+        except ScanDeadline:
+            notes.append(f"{name}: reader timeout (scan budget exhausted)")
+            break
         if budget[0] <= 0:
             notes.append("page budget reached")
             break
@@ -111,26 +181,46 @@ def read_pdf_pages(name: str, data: bytes, budget: list[int], ocr_fn=None) -> tu
         used_ocr = False
         if len(txt.strip()) < 60 and ocr_fn is not None:
             try:
-                pix = page.get_pixmap(dpi=200)
-                txt = ocr_fn(pix.tobytes("png")) or ""
+                check()
+                scale = min(200 / 72, 2200 / max(page.rect.width, page.rect.height, 1))
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
+                try:
+                    txt = ocr_fn(pix.tobytes("png")) or ""
+                finally:
+                    del pix
                 used_ocr = True
-            except Exception as e:  # pragma: no cover
+            except TimeoutError:
+                notes.append(f"{name} p{i+1}: OCR reader timeout")
+            except Exception:  # pragma: no cover
                 notes.append(f"{name} p{i+1}: OCR failed")
         elif len(txt.strip()) < 60:
             notes.append(f"{name} p{i+1}: no text layer (scan) and OCR is off")
-        pages.append(PageText(name, i + 1, txt, used_ocr, page.get_text("text") if not used_ocr else ""))
+        pages.append(PageText(name, i + 1, txt, used_ocr,
+                              page.get_text("text") if not used_ocr else "",
+                              positioned_text(page) if not used_ocr else txt))
     doc.close()
     return pages, notes
 
 
-def read_image(name: str, data: bytes, ocr_fn) -> tuple[list[PageText], list[str]]:
+def read_image(name: str, data: bytes, ocr_fn, budget=None) -> tuple[list[PageText], list[str]]:
+    try:
+        check()
+    except ScanDeadline:
+        return [], [f"{name}: reader timeout (scan budget exhausted)"]
+    if budget is not None:
+        if budget[0] <= 0:
+            return [], ["page budget reached"]
+        budget[0] -= 1
     if ocr_fn is None:
         return [], [f"{name}: image needs OCR and OCR is off"]
     try:
+        check()
         txt = ocr_fn(data) or ""
+    except TimeoutError:
+        return [], [f"{name}: OCR reader timeout"]
     except Exception:
         return [], [f"{name}: OCR failed"]
-    return [PageText(name, 1, txt, True)], []
+    return [PageText(name, 1, txt, True, layout=txt)], []
 
 
 def split_statements(pages: list[PageText]) -> list[Statement]:
@@ -143,6 +233,7 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
         cur = None
         buf: list[str] = []
         raws: list[str] = []
+        layouts: list[str] = []
         ocr = False
         for p in pgs:
             pers = find_periods(p.text)
@@ -150,19 +241,20 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
                 s, e, _ = pers[0]
                 if cur is None or (s, e) != (cur[0], cur[1]):
                     if cur is not None:
-                        out.append(Statement(fname, cur[0], cur[1], "\n".join(buf), ocr, "\n".join(raws)))
-                    cur, buf, raws, ocr = (s, e), [], [], False
-            if cur is not None:
-                buf.append(p.text); raws.append(p.raw)
-                ocr = ocr or p.ocr
+                        out.append(Statement(fname, cur[0], cur[1], "\n".join(buf), ocr, "\n".join(raws), "\f".join(layouts)))
+                        buf, raws, layouts, ocr = [], [], [], False
+                    cur = (s, e)
+            # Keep cover/header pages before the first activity summary (holder/product).
+            buf.append(p.text); raws.append(p.raw); layouts.append(p.layout or p.text)
+            ocr = ocr or p.ocr
         if cur is not None:
-            out.append(Statement(fname, cur[0], cur[1], "\n".join(buf), ocr, "\n".join(raws)))
+            out.append(Statement(fname, cur[0], cur[1], "\n".join(buf), ocr, "\n".join(raws), "\f".join(layouts)))
         elif pgs:
             # no period header at all: infer from transaction dates
             txt = "\n".join(p.text for p in pgs)
             inf = infer_period_from_dates(txt)
             if inf:
-                out.append(Statement(fname, inf[0], inf[1], txt, any(p.ocr for p in pgs), "\n".join(p.raw for p in pgs)))
+                out.append(Statement(fname, inf[0], inf[1], txt, any(p.ocr for p in pgs), "\n".join(p.raw for p in pgs), "\f".join(layouts)))
     return out
 
 
@@ -179,6 +271,8 @@ def infer_period_from_dates(text: str):
 
 
 DEP_LABELS = [
+    r"deposits\s*/\s*additions",
+    r"total\s+deposits\s+and\s+credits", r"deposits\s+and\s+credits",
     r"total\s+electronic\s+deposits", r"total\s+electronic\s+credits", r"total\s+other\s+deposits",
     r"credits?\s+this\s+period", r"deposits?\s+this\s+period",
     r"total\s+deposits\s+and\s+other\s+credits", r"deposits\s+and\s+other\s+credits", r"total\s+deposits\s+and\s+additions",
@@ -219,6 +313,122 @@ def parse_summary_balances(text: str):
     b = re.search(r"beginning\s+balance" + on + r"[^\d\-\(\$]*(" + MONEY + ")", text, re.I)
     e = re.search(r"ending\s+balance" + on + r"[^\d\-\(\$]*(" + MONEY + ")", text, re.I)
     return (money(b.group(1)) if b else None, money(e.group(1)) if e else None)
+
+
+def cents(value) -> int:
+    return int(Decimal(str(value)).quantize(Decimal("0.01")) * 100)
+
+
+def _activity_value(text: str, label: str) -> float | None:
+    h = re.search(r"Statement\s+period\s+activity\s+summary", text, re.I)
+    if not h:
+        return None
+    seg = text[h.end():h.end() + 2500]
+    seg = re.sub(r"-\s+(?=\$?\d)", "-", seg)
+    m = re.search(label + r"[^\d\-\(\$]*(" + MONEY + ")", seg, re.I)
+    return money(m[1]) if m else None
+
+
+def parse_wells_transactions(text: str, start: dt.date, end: dt.date, begin, end_bal, printed):
+    """Use printed column positions, never transfer descriptions, to sign activity.
+
+    A balance is printed on the LAST transaction of a posting date. Every day's
+    final balance and both printed totals must reconcile to the cent before the
+    table can establish full negative-day coverage.
+    """
+    txns = []
+    issues = []
+    table_totals = []
+    active = False
+    anchors = None
+    pending = None
+
+    def finish():
+        nonlocal pending
+        if pending is None:
+            return
+        d, cr, db, bal = pending
+        if (cr is None) == (db is None):
+            issues.append("dated transaction missing an unambiguous amount column")
+        else:
+            amount = abs(cr) if cr is not None else -abs(db)
+            txns.append((d, amount, bal, "credit" if cr is not None else "debit"))
+        pending = None
+
+    for line in text.splitlines():
+        if re.search(r"^\s*Transaction\s+history", line, re.I):
+            active = True
+            anchors = None
+            continue
+        if not active:
+            continue
+        crh = re.search(r"\bAdditions\b", line, re.I)
+        dbh = re.search(r"\bSubtractions\b", line, re.I)
+        blh = re.search(r"\bbalance\b", line, re.I)
+        if crh and dbh and blh and crh.end() < dbh.end() < blh.end():
+            anchors = (crh.end(), dbh.end(), blh.end())
+            continue
+        if re.match(r"^\s*(Totals?|Ending\s+balance)\b", line, re.I):
+            finish()
+            toks = MONEY_RE.findall(line)
+            if re.match(r"^\s*Totals?\b", line, re.I) and len(toks) == 2:
+                table_totals.append((abs(money(toks[0])), abs(money(toks[1]))))
+            active = False
+            continue
+        if not anchors:
+            continue
+        dm = re.match(r"^\s*(\d{1,2})/(\d{1,2})(?![\d/])\s+", line)
+        if dm:
+            finish()
+            mo, dy = int(dm[1]), int(dm[2])
+            try:
+                d = dt.date(end.year if mo == end.month else start.year, mo, dy)
+            except ValueError:
+                issues.append("invalid transaction date")
+                continue
+            if not start <= d <= end:
+                issues.append("transaction date outside activity period")
+                continue
+            pending = [d, None, None, None]
+        if pending is None:
+            continue
+        for m in MONEY_RE.finditer(line):
+            distances = [abs(m.end() - a) for a in anchors]
+            col = distances.index(min(distances))
+            if distances[col] > 4:
+                continue  # amount-like text in a description is not a numeric column
+            if pending[col + 1] is not None:
+                issues.append("duplicate amount in transaction column")
+            pending[col + 1] = money(m[0])
+    finish()
+    wd = _activity_value(text, r"Withdrawals\s*/\s*Subtractions")
+    wd = abs(wd) if wd is not None else None
+    cr_total = sum(cents(t[1]) for t in txns if t[1] > 0)
+    db_total = -sum(cents(t[1]) for t in txns if t[1] < 0)
+    reconciled = bool(txns) and not issues and None not in (begin, end_bal, printed, wd)
+    if reconciled:
+        reconciled = (cr_total == cents(printed) and db_total == cents(wd)
+                      and cents(begin) + cr_total - db_total == cents(end_bal))
+    if table_totals and any((cents(a), cents(b)) != (cr_total, db_total) for a, b in table_totals):
+        reconciled = False
+        issues.append("transaction-table totals differ")
+    daily = {}
+    run = cents(begin) if begin is not None else None
+    for i, (d, amount, bal, _) in enumerate(txns):
+        if run is not None:
+            run += cents(amount)
+        if bal is not None and (run is None or cents(bal) != run):
+            reconciled = False
+            issues.append("printed running balance does not reconcile")
+        if i + 1 == len(txns) or txns[i + 1][0] != d:
+            if bal is not None and run is not None and cents(bal) == run:
+                daily[d] = bal
+            else:
+                issues.append("final transaction of a date has no verified EOD balance")
+    if not reconciled:
+        issues.append("Wells Fargo activity does not reconcile to printed credits/debits/net")
+    complete = reconciled and not issues and begin is not None
+    return txns, daily, reconciled, complete, list(dict.fromkeys(issues))
 
 
 def parse_transactions(text: str, start: dt.date, end: dt.date, begin_bal):
@@ -319,9 +529,18 @@ def negative_days(txns, daily, begin_bal, start: dt.date, end: dt.date, end_bal=
         if not complete:
             # carry forward from first known day only; earlier days unknown
             pass
-        return sum(1 for v in eod.values() if v < 0), complete and len(eod) == len(days)
+        complete = complete and len(eod) == len(days)
+        count = sum(1 for v in eod.values() if v < 0)
+        return count if complete or count else None, complete
     run = [t for t in txns if t[2] is not None]
     if run and len(run) == len(txns):
+        verified = begin_bal is not None and end_bal is not None
+        previous = cents(begin_bal) if begin_bal is not None else None
+        for _d, amount, balance, _s in txns:
+            if previous is None or previous + cents(amount) != cents(balance):
+                verified = False
+            previous = cents(balance)
+        verified = verified and previous == cents(end_bal)
         last: dict[dt.date, float] = {}
         for d, _, bal, _s in txns:
             last[d] = bal
@@ -331,7 +550,9 @@ def negative_days(txns, daily, begin_bal, start: dt.date, end: dt.date, end_bal=
                 bal = last[d]
             if bal is not None:
                 eod[d] = bal
-        return sum(1 for v in eod.values() if v < 0), begin_bal is not None and len(eod) == len(days)
+        complete = verified and len(eod) == len(days)
+        count = sum(1 for v in eod.values() if v < 0)
+        return count if complete or count else None, complete
     # activity only: rebuild from beginning balance if the sums tie out later (caller checks)
     if begin_bal is not None and txns:
         net: dict[dt.date, float] = {}
@@ -344,9 +565,10 @@ def negative_days(txns, daily, begin_bal, start: dt.date, end: dt.date, end_bal=
         tied = (
             end_bal is not None
             and days[-1] in eod
-            and abs(eod[days[-1]] - end_bal) <= max(5.0, 0.005 * abs(end_bal))
+            and cents(eod[days[-1]]) == cents(end_bal)
         )
-        return sum(1 for v in eod.values() if v < 0), tied
+        count = sum(1 for v in eod.values() if v < 0)
+        return count if tied or count else None, tied
     return None, False
 
 
@@ -354,8 +576,23 @@ PERSONAL_KW = re.compile(r"\b(personal|total checking|premier plus|everyday chec
 BUSINESS_KW = re.compile(r"\bbusiness\b|\bcommercial\b|\bllc\b|\binc\b\.?|\bcorp\b", re.I)
 
 
+def account_header(text: str) -> str:
+    """Keep title/holder/summary evidence, excluding counterparties and marketing."""
+    stop = re.search(r"^\s*(?:Transaction\s+history|Deposits?\s+and\s+credits|Withdrawals?\s+and\s+debits|Deposit\s+Activity|Withdrawal\s+Activity|DEPOSITS\s*$|WITHDRAWALS\s*$|\d{1,2}[/-]\d{1,2}\b)", text, re.I | re.M)
+    head = text[:stop.start()] if stop else text[:2500]
+    # Wells Fargo can insert several pages of advertising before the summary.
+    marketing = re.search(r"^\s*(?:You and Wells Fargo|Other Wells Fargo Benefits)\b", head, re.I | re.M)
+    if marketing:
+        summary = re.search(r"Statement\s+period\s+activity\s+summary", head, re.I)
+        head = head[:marketing.start()] + (head[summary.start():] if summary else "")
+    return head
+
+
 def account_type(text: str) -> str:
-    head = text[:8000]
+    head = account_header(text)
+    # A specific personal product title outranks a transfer to Business Checking.
+    if re.search(r"^\s*Wells\s+Fargo\s+Everyday\s+Checking\b", head, re.I | re.M):
+        return "personal"
     if re.search(r"business\s+(complete|checking|advantage|fundamentals|basic|premium|banking|account|chec)|commercial (checking|account)|\bbusiness\b", head, re.I):
         return "business"
     if PERSONAL_KW.search(head):
@@ -364,9 +601,11 @@ def account_type(text: str) -> str:
 
 
 def bank_name(text: str) -> str:
+    if re.search(r"\bWells\s+Fargo\b", account_header(text), re.I):
+        return "Wells Fargo"
     skip = re.compile(r"https?://|www\.|@|\.com(?:/|$)|customer service|^p\.?o\.? box|phone|1\.\d{3}", re.I)
     hits = []
-    for ln in text.splitlines()[:80]:
+    for ln in account_header(text).splitlines()[:80]:
         s = ln.strip()
         s = re.sub(r"^(?:write us at|visit us at|mailed from)\s*:\s*", "", s, flags=re.I)
         if not (3 <= len(s) <= 80) or skip.search(s):
@@ -381,8 +620,9 @@ def bank_name(text: str) -> str:
 
 
 def last4(text: str) -> str:
-    m = re.search(r"account\s*(?:number|no\.?|#|ending(?:\s+in)?)\s*[:#]?\s*[\dxX*\- ]*?(\d{4})\b", text[:3000], re.I)
-    return m.group(1) if m else ""
+    m = re.search(r"account\s*(?:number|no\.?|#|ending(?:\s+in)?)\s*[:#]?\s*([\dxX*][\dxX*\- ]*)", account_header(text), re.I)
+    digits = re.sub(r"\D", "", m[1]) if m else ""
+    return digits[-4:] if len(digits) >= 4 else ""
 
 
 def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
@@ -394,7 +634,7 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
     notes: list[str] = []
     conf = 0.0
     begin, end_b = parse_summary_balances(text)
-    txns = parse_transactions(text, st.start, st.end, begin)
+    txns = parse_transactions(st.layout or text, st.start, st.end, begin)
     printed = summary_deposits(text)
     credits = [t for t in txns if t[1] > 0]
     sum_credits = round(sum(t[1] for t in credits), 2)
@@ -423,65 +663,221 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
     elif credits:
         gross, conf = sum_credits, 0.55
         notes.append("deposits summed from transaction lines, no printed total")
+    financial_reconciled = None
+    wells = bool(re.search(r"Wells\s+Fargo", text, re.I)
+                 and re.search(r"Statement\s+period\s+activity\s+summary", text, re.I))
+    if wells:
+        layout = st.layout or text
+        begin = _activity_value(layout, r"Beginning\s+balance\s+on\s+\d{1,2}/\d{1,2}")
+        end_b = _activity_value(layout, r"Ending\s+balance\s+on\s+\d{1,2}/\d{1,2}")
+        printed = _activity_value(layout, r"Deposits\s*/\s*Additions")
+        txns, daily, financial_reconciled, complete, issues = parse_wells_transactions(
+            layout, st.start, st.end, begin, end_b, printed)
+        period = activity_period(text)
+        if not period or period[:2] != (st.start, st.end):
+            financial_reconciled, complete = False, False
+            issues.append("current activity period not verified against statement header")
+        credits = [t for t in txns if t[1] > 0]
+        gross = printed
+        conf = 0.99 if financial_reconciled and complete else (0.75 if printed is not None else 0.0)
+        notes = issues
+        if financial_reconciled:
+            notes.append("printed credits/debits/net reconcile to the cent")
+        if complete:
+            nd, complete = negative_days([], daily, begin, st.start, st.end, end_b)
+            notes.append("verified EOD balances carried over non-posting days")
+        else:
+            # Unverified or incomplete activity cannot prove any zero-negative days.
+            nd, complete = None, False
+    else:
+        daily = parse_daily_table(text, st.start, st.end)
+        nd, complete = negative_days(txns, daily, begin, st.start, st.end, end_b)
     if st.ocr:
         conf = min(conf, 0.8)
         notes.append("read by OCR")
-    daily = parse_daily_table(text, st.start, st.end)
-    nd, complete = negative_days(txns, daily, begin, st.start, st.end, end_b)
+    header = account_header(text) + "\n" + account_header(st.raw)
     mr = MonthResult(
         month=ym, gross_deposits=gross, deposit_count=len(credits) or None,
         negative_days=nd, negative_days_complete=bool(complete), confidence=round(conf, 2),
         bank=bank_name(text) or bank_name(st.raw), last4=last4(text),
-        holder_text_match=name_match(name_candidates, text[:2500] + "\n" + st.raw[:2500]) if name_candidates else "no",
-        account_type=account_type(text[:3000] + "\n" + st.raw[:3000]), notes=notes,
+        holder_text_match=name_match(name_candidates, header) if name_candidates else "no",
+        account_type=account_type(header), notes=notes,
     )
+    for key, value in (("period_start", st.start.isoformat()), ("period_end", st.end.isoformat()),
+                       ("source_file", st.file), ("financial_reconciled", financial_reconciled)):
+        if key in MonthResult.__dataclass_fields__:
+            setattr(mr, key, value)
     return mr
 
 
+def _reader_strong(r: MonthResult) -> bool:
+    return (r.gross_deposits is not None and r.negative_days_complete
+            and getattr(r, "financial_reconciled", None) is not False
+            and (r.confidence >= 0.9 or getattr(r, "financial_reconciled", None) is True))
+
+
+def _record_rank(r: MonthResult):
+    return (_reader_strong(r), getattr(r, "financial_reconciled", None) is True,
+            r.negative_days_complete, bool(r.last4), r.confidence)
+
+
+def _same_statement(a: MonthResult, b: MonthResult) -> bool:
+    if a.month != b.month or (a.last4 and b.last4 and a.last4 != b.last4):
+        return False
+    if a.bank and b.bank and a.bank.strip().lower() != b.bank.strip().lower():
+        return False
+    for key in ("period_start", "period_end"):
+        av, bv = getattr(a, key, ""), getattr(b, key, "")
+        if av and bv and av != bv:
+            return False
+    af, bf = getattr(a, "source_file", ""), getattr(b, "source_file", "")
+    # Unknown account identifiers should not collapse separate account uploads.
+    return bool(a.last4 and b.last4) or bool(af and af == bf)
+
+
+def _facts_conflict(a: MonthResult, b: MonthResult) -> bool:
+    if (a.gross_deposits is not None and b.gross_deposits is not None
+            and cents(a.gross_deposits) != cents(b.gross_deposits)):
+        return True
+    if (a.negative_days_complete and b.negative_days_complete
+            and a.negative_days != b.negative_days):
+        return True
+    return (a.account_type != "unclear" and b.account_type != "unclear"
+            and a.account_type != b.account_type)
+
+
+def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
+    for i, old in enumerate(results):
+        if not _same_statement(old, incoming):
+            continue
+        conflict = _facts_conflict(old, incoming)
+        # A complete, reconciled native record never loses to a weak fallback.
+        winner, other = (incoming, old) if _record_rank(incoming) > _record_rank(old) else (old, incoming)
+        if conflict:
+            flag = ("review conflict: readers disagree for same statement "
+                    f"({old.month}, account {old.last4 or incoming.last4 or 'unknown'}; "
+                    f"deposits {old.gross_deposits} vs {incoming.gross_deposits}; "
+                    f"negative days {old.negative_days} vs {incoming.negative_days})")
+            if flag not in winner.notes:
+                winner.notes.append(flag)
+        for note in other.notes:
+            if note.startswith("review conflict:") and note not in winner.notes:
+                winner.notes.append(note)
+        results[i] = winner
+        return
+    # Distinct accounts/periods remain separate, with an explicit review flag.
+    for old in results:
+        if old.month == incoming.month:
+            flag = "review conflict: multiple accounts or statement periods for one month"
+            if flag not in old.notes:
+                old.notes.append(flag)
+            if flag not in incoming.notes:
+                incoming.notes.append(flag)
+    results.append(incoming)
+
+
 def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_fn=None):
-    from . import vision
-    if vision.enabled():
-        ocr_fn = None  # the AI reader handles scans/photos; no slow local OCR
+    from . import llm, vision
+    unique, seen = [], set()
+    for name, data in files:
+        digest = hashlib.sha256(data).digest()
+        if digest not in seen:
+            seen.add(digest)
+            unique.append((name, data))
+    files = unique
+    # Local bounded OCR remains available even when the optional AI reader is on.
     budget = [MAX_PAGES_TOTAL]
     pages: list[PageText] = []
     notes: list[str] = []
-    unreadable = 0
-    for name, data in files:
+    unreadable_files: set[str] = set()
+    limited_files: set[str] = set()
+    results: list[MonthResult] = []
+    source_results: dict[str, list[MonthResult]] = {}
+    found_statement = False
+    for index, (name, data) in enumerate(files):
+        try:
+            check()
+        except ScanDeadline:
+            notes.extend(f"{n}: reader timeout (scan budget exhausted)" for n, _ in files[index:])
+            break
         low = name.lower()
         if data[:5] == b"%PDF-" or low.endswith(".pdf"):
             p, n = read_pdf_pages(name, data, budget, ocr_fn)
         elif low.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")):
-            p, n = read_image(name, data, ocr_fn)
+            p, n = read_image(name, data, ocr_fn, budget)
         else:
             p, n = [], [f"{name}: unsupported file type"]
-        if not p:
-            unreadable += 1
+        if not p and not any("timeout" in note for note in n):
+            unreadable_files.add(name)
+        if any("page budget" in note or "only first" in note or "timeout" in note for note in n):
+            limited_files.add(name)
         pages += p
         notes += n
-    sts = split_statements(pages)
-    results = [analyze_statement(s, name_candidates) for s in sts]
-    from . import llm
-    if llm.enabled() and (not results or any(r.confidence < 0.6 or r.gross_deposits is None for r in results)):
-        try:  # fallback only: replace weak months with LLM reads; strong months stay rule-based
-            alltext = "\n".join(p.text for p in pages)
-            lr = llm.extract(alltext, name_candidates)
-            strong = {r.month for r in results if r.gross_deposits is not None and r.confidence >= 0.6}
-            results += [r for r in lr if r.month not in strong]
-            if lr:
-                notes.append("LLM fallback used")
-        except Exception:
-            notes.append("LLM fallback failed")
+        sts = split_statements(p)
+        found_statement = found_statement or bool(sts)
+        # Analyze the bounded text just read now, so a later OCR/provider timeout
+        # cannot throw away already-readable files. No additional pages or I/O.
+        for st in sts:
+            result = analyze_statement(st, name_candidates)
+            if st.file in limited_files:
+                result.negative_days_complete = False
+                if result.negative_days == 0:
+                    result.negative_days = None
+                result.notes.append("incomplete file read; needs review")
+            source_results.setdefault(name, []).append(result)
+            _merge_record(results, result)
+
+    def weak_files():
+        weak = []
+        for name, data in files:
+            if name in limited_files:
+                continue  # Do not bypass page/deadline limits through another reader.
+            rows = source_results.get(name, [])
+            if not rows or any(not _reader_strong(r) for r in rows):
+                weak.append((name, data))
+        return weak
+
+    def tag_source(row, name):
+        if "source_file" in MonthResult.__dataclass_fields__ and not row.source_file:
+            row.source_file = name
+
+    if llm.enabled():
+        for name, _ in weak_files():
+            try:
+                check()
+                alltext = "\n".join(p.text for p in pages if p.file == name)
+                if not alltext.strip():
+                    continue
+                lr = llm.extract(alltext, name_candidates)
+                for row in lr:
+                    tag_source(row, name)
+                    _merge_record(results, row)
+                    source_results.setdefault(name, []).append(row)
+                if lr:
+                    unreadable_files.discard(name)
+                    notes.append(f"{name}: LLM fallback used")
+            except TimeoutError:
+                notes.append(f"{name}: LLM reader timeout")
+                break
+            except Exception:
+                notes.append(f"{name}: LLM fallback failed")
     usage = None
-    from . import vision
     if vision.enabled():
-        strong = {r.month for r in results if r.gross_deposits is not None and r.confidence >= 0.9}
-        if len(strong) < 4:  # parser could not fully read the pack: ask the AI reader, parser stays as cross-check
-            vm, vn, usage = vision.read_files(files, name_candidates)
-            notes += vn
-            for m in vm:
-                if m.month in strong:
-                    continue  # strong parser read wins
-                results.append(m)
-            if vm:
-                unreadable = 0
-    return results, notes, unreadable, bool(sts) or bool(results), usage
+        selected = weak_files()
+        if selected:
+            try:
+                check()
+                vm, vn, usage = vision.read_files(selected, name_candidates)
+                notes += vn
+                for row in vm:
+                    if len(selected) == 1:
+                        tag_source(row, selected[0][0])
+                    _merge_record(results, row)
+                    source = getattr(row, "source_file", "")
+                    if source:
+                        unreadable_files.discard(source)
+            except TimeoutError:
+                notes.append("AI reader timeout")
+            except Exception:
+                notes.append("AI reader fallback failed")
+    return results, notes, len(unreadable_files), found_statement or bool(results), usage

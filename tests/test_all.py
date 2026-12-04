@@ -7,12 +7,13 @@ HERE = os.path.dirname(__file__)
 LIVE = "/workspace/btc-scanner-livetest-1202"
 TODAY = dt.date(2026, 12, 2)
 
-def test_window_rolls_on_the_3rd():
+def test_window_rolls_on_the_6th():
     assert required_months(dt.date(2026, 12, 2)) == ["2026-07", "2026-08", "2026-09", "2026-10"]
-    assert required_months(dt.date(2026, 12, 3)) == ["2026-08", "2026-09", "2026-10", "2026-11"]
+    assert required_months(dt.date(2026, 12, 5)) == ["2026-07", "2026-08", "2026-09", "2026-10"]
+    assert required_months(dt.date(2026, 12, 6)) == ["2026-08", "2026-09", "2026-10", "2026-11"]
     assert required_months(dt.date(2026, 12, 31)) == ["2026-08", "2026-09", "2026-10", "2026-11"]
     assert required_months(dt.date(2027, 1, 2)) == ["2026-08", "2026-09", "2026-10", "2026-11"]
-    assert required_months(dt.date(2027, 1, 3)) == ["2026-09", "2026-10", "2026-11", "2026-12"]
+    assert required_months(dt.date(2027, 1, 6)) == ["2026-09", "2026-10", "2026-11", "2026-12"]
     assert required_months(dt.date(2027, 3, 1)) == ["2026-10", "2026-11", "2026-12", "2027-01"]
 
 def test_name_match():
@@ -32,14 +33,15 @@ def test_boundaries():
     assert decide(mk([6000] * 4, negative_days=3), TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"  # 12 total
     ms = mk([6000] * 4); ms[0].negative_days = 10; ms[1].negative_days = 0; ms[2].negative_days = 0; ms[3].negative_days = 0
     assert decide(ms, TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"
-    d = decide(mk([8000] * 3), TODAY, ["x"]); assert d.outcome == "PASS" and "missing" in d.message.lower()   # one month missing is OK
+    assert decide(mk([8000] * 3), TODAY, ["x"]).outcome == "MISSING_ITEMS"  # newest missing is NOT optional
+    d = decide(mk([8000] * 4)[1:], TODAY, ["x"]); assert d.outcome == "PASS" and "oldest" in d.message.lower()
     assert decide(mk([8000] * 2), TODAY, ["x"]).outcome == "MISSING_ITEMS"
     # deposit sources are never questioned: a huge one-off still counts as revenue
-    assert decide(mk([40000, 0, 0, 0]), TODAY, ["x"]).outcome == "REVIEW" or True
+    assert decide(mk([40000, 0, 0, 0]), TODAY, ["x"]).outcome == "PASS"
     assert decide(mk([6000] * 4, negative_days_complete=False), TODAY, ["x"]).outcome == "REVIEW"
     assert decide([], TODAY, ["x"], any_statement_found=False).outcome == "REVIEW"
     low_conf = mk([8000] * 4, confidence=0.4)
-    assert decide(low_conf, TODAY, ["x"]).outcome == "MISSING_ITEMS"
+    assert decide(low_conf, TODAY, ["x"]).outcome == "REVIEW"  # uncertain reads must not claim absent documents
 
 def _cases():
     out = []
