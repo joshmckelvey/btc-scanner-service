@@ -73,6 +73,7 @@ class MonthResult:
     holder_text_match: str = "no"
     account_type: str = "unclear"   # business | personal | unclear
     notes: list[str] = field(default_factory=list)
+    deposits_reconciled: bool = True   # False when the deposit figure was not checked against the statement
 
 
 @dataclass
@@ -89,13 +90,23 @@ def month_label(ym: str) -> str:
     return dt.date(int(y), int(m), 1).strftime("%B %Y")
 
 
+def _prefer(new: MonthResult, old: MonthResult) -> bool:
+    """True when new is the row to keep for this month. A reconciled read beats a guess;
+    otherwise higher confidence, then the larger gross (one account, not an average of duplicates)."""
+    if bool(new.deposits_reconciled) != bool(old.deposits_reconciled):
+        return bool(new.deposits_reconciled)
+    if new.confidence != old.confidence:
+        return new.confidence > old.confidence
+    return (new.gross_deposits or 0) > (old.gross_deposits or 0)
+
+
 def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str],
            unreadable_files: int = 0, any_statement_found: bool = True) -> Decision:
     req = required_months(today)
     by = {}
     for r in months:
-        # keep best-confidence record per month
-        if r.month in req and (r.month not in by or r.confidence > by[r.month].confidence):
+        # one row per month: never average duplicate accounts or a second copy of the same file
+        if r.month in req and (r.month not in by or _prefer(r, by[r.month])):
             by[r.month] = r
     readable = {k: v for k, v in by.items() if v.gross_deposits is not None and v.confidence >= 0.6}
     missing = [m for m in req if m not in readable]
@@ -126,6 +137,12 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
     nm = "yes" if "yes" in matches else ("partial" if "partial" in matches else "no")
     d.update(account_type=acct, business_name_match=nm)
 
+    # A deposit figure we could not check is not a basis for PASS or for a hard fail.
+    if any(not readable[m].deposits_reconciled for m in readable):
+        d["deposits_reconciled"] = False
+        return Decision("REVIEW", "REVIEW",
+                        "Deposit totals could not be reconciled to the printed statement figures.", detail=d)
+
     safety = peak >= SAFETY_GROSS_ANY_MONTH
     # 1) personal bank with no DBA / business name on it
     if acct == "personal" and nm == "no":
@@ -141,14 +158,18 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
             return Decision("REVIEW", "REVIEW", "Low average but one $15K+ month; needs a person.", detail=d)
         return Decision("DNQ_LOW_REV", "FAIL", f"Average monthly deposits ${avg:,.0f} is under $5,000.", detail=d)
 
-    # 3) negative days
-    known = sum(readable[m].negative_days or 0 for m in readable)
-    complete = all(readable[m].negative_days_complete for m in readable)
-    d.update(negative_days_total=known, negative_days_complete=complete)
-    if known >= NEG_DAYS_FAIL:
-        return Decision("DNQ_NEG_DAYS", "FAIL", f"{known} negative-balance days (limit is under {NEG_DAYS_FAIL}).", detail=d)
-    if not complete and NEG_UNKNOWN_POLICY == "review":
-        return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)
+    # 3) negative days. Unknown is not zero: an incomplete read is REVIEW, never a rejection
+    # and never a pass that assumed the missing days were positive.
+    complete = all(readable[m].negative_days_complete and readable[m].negative_days is not None for m in readable)
+    if not complete:
+        d.update(negative_days_total=None, negative_days_complete=False)
+        if NEG_UNKNOWN_POLICY == "review":
+            return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)
+    else:
+        known = sum(int(readable[m].negative_days) for m in readable)
+        d.update(negative_days_total=known, negative_days_complete=True)
+        if known >= NEG_DAYS_FAIL:
+            return Decision("DNQ_NEG_DAYS", "FAIL", f"{known} negative-balance days (limit is under {NEG_DAYS_FAIL}).", detail=d)
 
     msg = "Pass"
     if missing:

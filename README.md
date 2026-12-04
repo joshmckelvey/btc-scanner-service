@@ -17,7 +17,9 @@ Returns: `status` PASS|FAIL|REVIEW, `outcome` PASS|DNQ_PERSONAL_BANK|DNQ_LOW_REV
 - Average monthly deposits under $5,000 = DNQ_LOW_REV. Deposit sources are never questioned (gross deposits).
 - 10+ negative-balance days across the months = DNQ_NEG_DAYS (every calendar day counted, balance carried forward).
 - Safety: any month at $15K+ gross can never be DNQ personal or DNQ low rev, it goes to REVIEW.
-- Unreadable, unclear business/personal, or daily balances that cannot be fully read = REVIEW (`NEG_UNKNOWN_POLICY=pass` makes the last one pass).
+- Unreadable, unclear business/personal, or daily balances that cannot be fully read = REVIEW (`NEG_UNKNOWN_POLICY=pass` makes the last one pass). An unknown negative-day count is not treated as zero.
+- Text PDFs are read from the text layer. Pages with no text (scans, photos) are OCR'd locally; tesseract is installed in the Docker image. The AI reader, if enabled, is only asked about sections that still do not reconcile, a few pages at a time.
+- `POST /scan` returns a job id immediately. The verdict is stored (not the PDF) so `GET /scan/{job_id}` still works after a restart when `SCAN_JOBS_DB` is on the Render disk. A job that was still running when the process died comes back as REVIEW, not 404.
 
 ## Run / test
     python -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt

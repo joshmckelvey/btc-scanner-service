@@ -2,14 +2,24 @@ services:
   - type: web
     name: btc-statement-scanner
     runtime: docker
-    plan: starter       # $7/mo, 512 MB
+    plan: starter       # $7/mo, 512 MB. One scan at a time; do not scale this service out.
     healthCheckPath: /health
     autoDeploy: false
+    # Verdicts only (sqlite). Statement PDFs are not written here. Without this disk,
+    # a restart forgets job ids and GET /scan/{id} returns 404.
+    disk:
+      name: scanner-jobs
+      mountPath: /var/scanner
+      sizeGB: 1
     envVars:
       - key: SCANNER_API_KEY
         sync: false         # Josh or ops pastes a long random value in the Render dashboard
       - key: NEG_UNKNOWN_POLICY
         value: review
+      - key: SCAN_JOBS_DB
+        value: /var/scanner/jobs.sqlite
+      - key: SCAN_WORKERS
+        value: "1"
       # optional, off by default. Only if Josh approves an LLM key for odd statement layouts:
       # - key: LLM_API_KEY
       #   sync: false
