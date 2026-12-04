@@ -448,7 +448,9 @@ def parse_transactions(text: str, start: dt.date, end: dt.date, begin_bal):
         if re.match(r"^(total|subtotal)\b", s, re.I):
             continue
         hdr_only = not MONEY_RE.search(s) and not re.match(r"^\d{1,2}[/-]\d{1,2}", s)
-        if hdr_only and len(s) < 70:
+        # Column alignment spaces are not part of a heading's semantic length.
+        # Keep the original positioned row intact for transaction parsing.
+        if hdr_only and len(" ".join(s.split())) < 70:
             if DEBIT_HDR.search(s) and not CREDIT_HDR.search(s):
                 section = "debit"
             elif CREDIT_HDR.search(s) and not DEBIT_HDR.search(s):
@@ -481,13 +483,10 @@ def parse_transactions(text: str, start: dt.date, end: dt.date, begin_bal):
             prev_bal = bal
             if section == "debit":
                 amt = -abs(amt)
-            elif section == "credit":
-                amt = abs(amt)
+            # Without a prior balance, a credit heading cannot erase a minus.
         else:
             if section == "debit":
                 amt = -abs(amt)
-            elif section == "credit":
-                amt = abs(amt)
             elif amt > 0 and section is None:
                 pass
         txns.append((d, amt, bal, section))
