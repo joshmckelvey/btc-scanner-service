@@ -4,6 +4,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY scanner ./scanner
-ENV PYTHONUNBUFFERED=1 OMP_THREAD_LIMIT=1
-# one worker + one scan at a time keeps memory flat
+ENV PYTHONUNBUFFERED=1 OMP_THREAD_LIMIT=1 SCAN_WORKERS=1
+# one process, one scan at a time. Page images are rendered one at a time in the app.
 CMD ["sh", "-c", "uvicorn scanner.api:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import datetime as dt
+import gc
 import os
 import resource
 import time
@@ -14,7 +15,16 @@ try:  # optional OCR, present in the Docker image
     import io, shutil
 
     def _ocr(png: bytes) -> str:
-        return pytesseract.image_to_string(Image.open(io.BytesIO(png)))
+        im = Image.open(io.BytesIO(png))
+        try:
+            im.load()
+            if max(im.size) > 2400:
+                im.thumbnail((2400, 2400))
+            if im.mode not in ("L", "1"):
+                im = im.convert("L")
+            return pytesseract.image_to_string(im)
+        finally:
+            im.close()
     OCR = _ocr if shutil.which("tesseract") else None
 except Exception:  # pragma: no cover
     OCR = None
@@ -121,6 +131,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         dec.detail["months_uploaded"] = uploaded
         dec = _safety(dec, months)
     except Exception as e:  # never raise to the site: fall back to REVIEW
+        gc.collect()
         return {"application_id": application_id, "status": "REVIEW", "outcome": "REVIEW", "message": "Scanner error; saved for manual review.",
                 "error": type(e).__name__, "elapsed_ms": int((time.time() - t0) * 1000), "peak_rss_mb": peak_rss_mb(),
                 "version": VERSION, "is_test": test}
@@ -130,6 +141,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         rows.append({"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits, "deposit_count": m.deposit_count,
                      "negative_days": m.negative_days, "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
                      "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes})
+    gc.collect()
     return {
         "application_id": application_id, "status": dec.status, "outcome": dec.outcome, "message": dec.message,
         "next_screen": screen, "screen_message": screen_msg,

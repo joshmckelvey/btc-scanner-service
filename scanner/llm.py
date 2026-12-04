@@ -44,12 +44,19 @@ def extract(text: str, name_candidates: list[str], call=_call) -> list[MonthResu
         conf = 0.8 if dep is not None else 0.0
         bb, eb, wd = s.get("beginning_balance"), s.get("ending_balance"), s.get("total_withdrawals")
         notes = ["read by LLM"]
+        reconciled = False
         if dep is not None and None not in (bb, eb, wd):
-            if abs(bb + dep - wd - eb) > max(5.0, 0.005 * abs(eb)):
+            try:
+                tied = abs(float(bb) + float(dep) - abs(float(wd)) - float(eb)) <= max(5.0, 0.005 * abs(float(eb)))
+            except (TypeError, ValueError):
+                tied = False
+            if tied:
+                reconciled = True
+            else:
                 conf = 0.5; notes.append("LLM numbers do not tie to balances")
-        nd = s.get("negative_balance_days")
+        # The model does not return a daily-balance series, so the negative-day count is unverified.
         out.append(MonthResult(month=f"{mid.year:04d}-{mid.month:02d}", gross_deposits=float(dep) if dep is not None else None,
-                               negative_days=nd, negative_days_complete=False, confidence=conf, bank=s.get("bank", ""), last4=s.get("last4", ""),
+                               negative_days=None, negative_days_complete=False, confidence=conf, bank=s.get("bank", ""), last4=str(s.get("last4") or ""),
                                holder_text_match=name_match(name_candidates, s.get("holder", "")) if name_candidates else "no",
-                               account_type=s.get("account_type", "unclear"), notes=notes))
+                               account_type=s.get("account_type", "unclear"), notes=notes, deposits_reconciled=reconciled))
     return out
