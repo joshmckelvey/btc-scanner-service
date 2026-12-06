@@ -13,7 +13,7 @@ import warnings
 warnings.filterwarnings("ignore")
 import pymupdf  # noqa: E402
 
-from .rules import MonthResult, bank_identity, name_match  # noqa: E402
+from .rules import MonthResult, bank_identity, name_match, _readable  # noqa: E402
 from .budget import check, ScanDeadline  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
@@ -391,7 +391,16 @@ def category_daily_balances(text: str, start: dt.date, end: dt.date, ending):
         return None, False
     pairs = {}
     conflict = False
-    for mo, day, year, amount in re.findall(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{2,4})\s+(" + MONEY + r")\+?", text[header.end():]):
+    segment = text[header.end():]
+    pattern = r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{2,4})\s+(" + MONEY + r")(?:[ \t]*([+-]))?"
+    for match in re.finditer(pattern, segment):
+        mo, day, year, amount, suffix = match.groups()
+        amount = re.sub(r"\s+", "", amount) + (suffix or "")
+        number = r"\$?(?:\d{1,3}(?:,\d{3})*|\d+)\.\d{2}"
+        if (not re.fullmatch(r"(?:-?" + number + r"|" + number + r"[-+]|\(" + number + r"\))", amount)
+                or re.match(r"[ \t]*[-+().,]", segment[match.end():])):
+            conflict = True
+            continue
         try:
             date = dt.date(_year(year), int(mo), int(day))
         except ValueError:
@@ -810,6 +819,10 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
                        ("source_file", st.file), ("financial_reconciled", financial_reconciled)):
         if key in MonthResult.__dataclass_fields__:
             setattr(mr, key, value)
+    if (not st.ocr and financial_reconciled is True
+            and "printed category credits/debits/net reconcile to the cent" in notes
+            and isinstance(nd, int) and not isinstance(nd, bool) and nd >= 0):
+        mr.negative_days_verified_minimum = nd
     return mr
 
 
@@ -851,6 +864,26 @@ def _facts_conflict(a: MonthResult, b: MonthResult) -> bool:
 
 def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
     for i, old in enumerate(results):
+        # The category table explicitly dates its previous closing balance.
+        # A failed AI read can mistake that for day one; prefer the verified
+        # boundary only for the same source/account and exactly one prior day.
+        for native, failed in ((old, incoming), (incoming, old)):
+            try:
+                previous_close = (dt.date.fromisoformat(native.period_start)
+                                  - dt.timedelta(days=1)).isoformat()
+            except ValueError:
+                continue
+            if (native.source_file and native.source_file == failed.source_file
+                    and native.last4 and native.last4 == failed.last4
+                    and native.bank and bank_identity(native.bank) == bank_identity(failed.bank)
+                    and native.month == failed.month and native.period_end == failed.period_end
+                    and failed.period_start == previous_close
+                    and native.financial_reconciled is True and native.confidence >= .9
+                    and "printed category credits/debits/net reconcile to the cent" in native.notes
+                    and "read by AI reader" not in native.notes
+                    and failed.financial_reconciled is False and "read by AI reader" in failed.notes):
+                results[i] = native
+                return
         if not _same_statement(old, incoming):
             continue
         # An explicitly failed secondary AI read is not independent financial
@@ -887,7 +920,9 @@ def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
         return
     # Distinct accounts/periods remain separate, with an explicit review flag.
     for old in results:
-        if old.month == incoming.month:
+        # A low-confidence/non-readable row cannot establish a second account.
+        # Retain it diagnostically, but do not poison otherwise usable evidence.
+        if old.month == incoming.month and _readable(old) and _readable(incoming):
             flag = "review conflict: multiple accounts or statement periods for one month"
             if flag not in old.notes:
                 old.notes.append(flag)

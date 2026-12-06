@@ -74,7 +74,7 @@ def _month_span(yms):
     if len(ys) == 1:
         return lab(ys[0])
     if contig and all(ym.startswith(y0) for ym in ys):
-        a, b = lab(ys[0], False), lab(ys[-1])
+        a, b = lab(ys[0], False), lab(ys[-1], False)
         return f"{a}-{b} {y0}" if len(ys) > 2 else f"{a} and {b} {y0}"
     if len(ys) == 2:
         return lab(ys[0]) + " and " + lab(ys[1])
@@ -141,7 +141,8 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
                      "negative_days": m.negative_days, "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
                      "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes,
                      "period_start": m.period_start, "period_end": m.period_end, "source_file": m.source_file,
-                     "financial_reconciled": m.financial_reconciled})
+                     "financial_reconciled": m.financial_reconciled,
+                     "negative_days_verified_minimum": m.negative_days_verified_minimum})
     return {
         "application_id": application_id, "status": dec.status, "outcome": dec.outcome, "message": dec.message,
         "next_screen": screen, "screen_message": screen_msg,

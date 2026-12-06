@@ -76,6 +76,7 @@ class MonthResult:
     period_end: str = ""
     source_file: str = ""
     financial_reconciled: bool | None = None
+    negative_days_verified_minimum: int | None = None
 
 
 @dataclass
@@ -214,7 +215,7 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         items = [f"{month_label(m)} statement" for m in missing]
         return Decision("MISSING_ITEMS", "REVIEW", "Missing statements: " + ", ".join(items), missing_items=items, detail=d)
     if any(r.financial_reconciled is False or getattr(r, "incomplete", False) or
-           any("incomplete" in note.lower() for note in r.notes) or
+           any("incomplete" in note.lower() and note != "daily balances incomplete/unknown; negative-day coverage unverified" for note in r.notes) or
            ("read by AI reader" in r.notes and r.financial_reconciled is not True) for r in readable.values()):
         return Decision("REVIEW", "REVIEW", "Printed totals could not be reconciled; financial figures need a person.", detail=d)
 
@@ -231,6 +232,17 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         return Decision("DNQ_LOW_REV", "FAIL", f"Average monthly deposits ${avg:,.0f} is under $5,000.", detail=d)
     over_limit = {m: r.negative_days for m, r in readable.items()
                   if _negative_valid(r) and r.negative_days > MAX_NEG_DAYS_PER_MONTH}
+    # Complete coverage is necessary for PASS, but eleven independently printed
+    # negative dates already prove a violation even if other dates are unknown.
+    for month, row in readable.items():
+        minimum = row.negative_days_verified_minimum
+        if (row.financial_reconciled is True and row.confidence >= .9
+                and "printed category credits/debits/net reconcile to the cent" in row.notes
+                and "read by AI reader" not in row.notes and "read by OCR" not in row.notes
+                and minimum == row.negative_days
+                and _negative_valid(replace(row, negative_days=minimum, negative_days_complete=True))
+                and minimum > MAX_NEG_DAYS_PER_MONTH):
+            over_limit[month] = minimum
     if over_limit:
         counts = ", ".join(f"{month_label(m)}: {n}" for m, n in sorted(over_limit.items()))
         return Decision("DNQ_NEG_DAYS", "FAIL",
