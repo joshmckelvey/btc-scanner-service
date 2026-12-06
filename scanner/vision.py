@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 import pymupdf
 
 from . import budget
-from .rules import MonthResult, name_match
+from .rules import MonthResult, bank_identity, name_match
 
 MAX_PAGES_PER_FILE = 40
 MAX_PAGES_TOTAL = 80
@@ -223,7 +223,7 @@ def _identity(statement: dict) -> tuple:
     names = statement.get("account_names")
     names = tuple(sorted(n.strip().casefold() for n in names if isinstance(n, str))) if isinstance(names, list) else ()
     last4 = str(statement.get("last4") or "")[-4:]
-    bank = str(statement.get("bank") or "").strip().casefold()
+    bank = bank_identity(str(statement.get("bank") or ""))
     account = ("last4", bank, last4) if last4 else ("holder", names, bank)
     return statement.get("period_start"), statement.get("period_end"), account
 

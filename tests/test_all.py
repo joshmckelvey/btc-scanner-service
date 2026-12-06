@@ -30,8 +30,10 @@ def test_boundaries():
     assert decide(mk([5000] * 4), TODAY, ["x"]).outcome == "PASS"            # exactly $5K avg passes
     assert decide(mk([4999.99] * 4), TODAY, ["x"]).outcome == "DNQ_LOW_REV"
     assert decide(mk([6000] * 4, negative_days=2), TODAY, ["x"]).outcome == "PASS"   # 8 total
-    assert decide(mk([6000] * 4, negative_days=3), TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"  # 12 total
+    assert decide(mk([6000] * 4, negative_days=3), TODAY, ["x"]).outcome == "PASS"  # each month <= 10
     ms = mk([6000] * 4); ms[0].negative_days = 10; ms[1].negative_days = 0; ms[2].negative_days = 0; ms[3].negative_days = 0
+    assert decide(ms, TODAY, ["x"]).outcome == "PASS"  # exactly 10 in a month is allowed
+    ms[0].negative_days = 11
     assert decide(ms, TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"
     assert decide(mk([8000] * 3), TODAY, ["x"]).outcome == "MISSING_ITEMS"  # newest missing is NOT optional
     d = decide(mk([8000] * 4)[1:], TODAY, ["x"]); assert d.outcome == "PASS" and "oldest" in d.message.lower()

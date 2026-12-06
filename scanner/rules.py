@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 MIN_AVG_DEPOSITS = 5000.0
-NEG_DAYS_FAIL = 10
+MAX_NEG_DAYS_PER_MONTH = 10
 MIN_MONTHS_PRESENT = 3  # ONLY the oldest of four may be absent
 SAFETY_GROSS_ANY_MONTH = 15000.0
 
@@ -101,7 +101,23 @@ def _readable(r: MonthResult) -> bool:
 
 
 def _identity(r: MonthResult):
-    return (r.bank.strip().lower(), r.last4, r.period_start, r.period_end)
+    return (bank_identity(r.bank), r.last4, r.period_start, r.period_end)
+
+
+def bank_identity(bank: str) -> str:
+    """Exact printed-name aliases only; never fuzzy-match different institutions."""
+    label = " ".join(re.sub(r"[^a-z0-9]+", " ", (bank or "").casefold()).split())
+    aliases = {
+        "chase": "jpmorgan chase",
+        "chase bank": "jpmorgan chase",
+        "jpmorgan chase": "jpmorgan chase",
+        "jpmorgan chase bank": "jpmorgan chase",
+        "jpmorgan chase bank n a": "jpmorgan chase",
+        "wells fargo": "wells fargo",
+        "wells fargo bank": "wells fargo",
+        "wells fargo bank n a": "wells fargo",
+    }
+    return aliases.get(label, label)
 
 
 def _same_values(a: MonthResult, b: MonthResult) -> bool:
@@ -123,7 +139,7 @@ def resolve_months(months: list[MonthResult]) -> tuple[dict[str, MonthResult], l
         first = rows[0]
         conflict = any(any(note.startswith("review conflict:") for note in row.notes) for row in rows)
         for other in rows[1:]:
-            same_account = first.bank.strip().lower() == other.bank.strip().lower() and first.last4 == other.last4
+            same_account = bank_identity(first.bank) == bank_identity(other.bank) and first.last4 == other.last4
             same_period = (first.period_start, first.period_end) == (other.period_start, other.period_end)
             if not same_account or not same_period:
                 conflict = True
@@ -187,6 +203,8 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         d.update(avg_monthly_deposits=round(avg, 2), min_month=round(min(vals), 2), max_month=round(peak, 2),
                  account_type=acct, business_name_match=nm, negative_days_total=known if complete else None,
                  negative_days_known_total=known, negative_days_complete=complete)
+        d["negative_days_by_month"] = {m: r.negative_days if _negative_valid(r) else None
+                                       for m, r in readable.items()}
 
     # Coverage is independent of financial approval. ONLY the oldest can be optional.
     if missing and missing != req[:1]:
@@ -211,8 +229,13 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         if safety:
             return Decision("REVIEW", "REVIEW", "Low average but one $15K+ month; needs a person.", detail=d)
         return Decision("DNQ_LOW_REV", "FAIL", f"Average monthly deposits ${avg:,.0f} is under $5,000.", detail=d)
-    if known >= NEG_DAYS_FAIL:
-        return Decision("DNQ_NEG_DAYS", "FAIL", f"{known} verified negative-balance days (limit is under {NEG_DAYS_FAIL}).", detail=d)
+    over_limit = {m: r.negative_days for m, r in readable.items()
+                  if _negative_valid(r) and r.negative_days > MAX_NEG_DAYS_PER_MONTH}
+    if over_limit:
+        counts = ", ".join(f"{month_label(m)}: {n}" for m, n in sorted(over_limit.items()))
+        return Decision("DNQ_NEG_DAYS", "FAIL",
+                        f"Verified negative-balance days exceed {MAX_NEG_DAYS_PER_MONTH} in a month ({counts}); "
+                        f"the limit is {MAX_NEG_DAYS_PER_MONTH} or fewer in each month.", detail=d)
     if not complete:
         return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)
     msg = "Pass" if not missing else "Pass with only the oldest month missing: " + month_label(missing[0])

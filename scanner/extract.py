@@ -13,7 +13,7 @@ import warnings
 warnings.filterwarnings("ignore")
 import pymupdf  # noqa: E402
 
-from .rules import MonthResult, name_match  # noqa: E402
+from .rules import MonthResult, bank_identity, name_match  # noqa: E402
 from .budget import check, ScanDeadline  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
@@ -77,6 +77,20 @@ def find_periods(text: str) -> list[tuple[dt.date, dt.date, int]]:
     current = activity_period(text)
     if current:
         return [current]
+    # Category summaries state the PREVIOUS closing balance date, not day one.
+    if re.search(r"\bCategory\s+Number\s+Amount\b", text, re.I):
+        begin = re.search(r"Balance\s+Forward\s+From\s+(\d{1,2}/\d{1,2}/\d{2,4})", text, re.I)
+        end = re.search(r"Ending\s+Balance\s+On\s+(\d{1,2}/\d{1,2}/\d{2,4})", text, re.I)
+        if begin and end:
+            try:
+                def date(value):
+                    m, d, y = value.split("/")
+                    return dt.date(_year(y), int(m), int(d))
+                start, finish = date(begin[1]) + dt.timedelta(days=1), date(end[1])
+                if 20 <= (finish - start).days + 1 <= 35:
+                    return [(start, finish, begin.start())]
+            except ValueError:
+                pass
     out = []
     for pi, pat in enumerate(PERIOD_PATTERNS):
         for m in pat.finditer(text):
@@ -291,7 +305,7 @@ def summary_deposits(text: str) -> float | None:
         rx = re.compile(pat, re.I)
         for i, ln in enumerate(lines):
             if rx.search(ln):
-                if re.search(r"daily|ledger", ln, re.I):
+                if re.search(r"daily|ledger|your\s+total\s+deposits\s*=", ln, re.I):
                     continue
                 toks = MONEY_RE.findall(ln[rx.search(ln).end():])
                 if not toks and i + 1 < len(lines):
@@ -317,6 +331,84 @@ def parse_summary_balances(text: str):
 
 def cents(value) -> int:
     return int(Decimal(str(value)).quantize(Decimal("0.01")) * 100)
+
+
+def category_summary(text: str):
+    """Parse only the printed Category/Number/Amount account summary table.
+
+    Its non-overlapping credit components are flows; 'Your Total Deposits' in
+    the account overview is a balance. Unknown/duplicate category rows cannot
+    certify reconciliation. Input must retain positioned rows.
+    """
+    header = re.search(r"^\s*Category\s+Number\s+Amount\s*$", text, re.I | re.M)
+    if not header:
+        return None
+    credit_labels = {"deposits", "automatic deposits", "miscellaneous credits"}
+    debit_labels = {"debits", "automatic teller withdrawals", "automatic withdrawals", "card activity"}
+    values, issues = {}, []
+    begin = ending = None
+    ended = False
+    for line in text[header.end():].splitlines():
+        if not line.strip():
+            continue
+        boundary = re.fullmatch(r"\s*(Balance\s+Forward\s+From|Ending\s+Balance\s+On)\s+"
+                                r"\d{1,2}/\d{1,2}/\d{2,4}\s+(" + MONEY + r")\+?\s*", line, re.I)
+        if boundary:
+            if boundary[1].lower().startswith("balance"):
+                if begin is not None:
+                    issues.append("duplicate category beginning balance")
+                begin = money(boundary[2])
+            else:
+                ending = money(boundary[2])
+                ended = True
+                break
+            continue
+        row = re.fullmatch(r"\s*([A-Za-z][A-Za-z ]*?)\s+(\d+)\s+(" + MONEY + r")\+?\s*", line)
+        if not row:
+            issues.append("unrecognized category summary row")
+            continue
+        label = " ".join(row[1].lower().split())
+        amount = money(row[3])
+        if label not in credit_labels | debit_labels or label in values or amount < 0:
+            issues.append("unknown, duplicate or invalid category summary value")
+            continue
+        values[label] = amount
+    credit = sum(cents(value) for label, value in values.items() if label in credit_labels)
+    debit = sum(cents(value) for label, value in values.items() if label in debit_labels)
+    reconciled = (ended and begin is not None and ending is not None and not issues
+                  and bool(credit_labels & values.keys()) and bool(debit_labels & values.keys())
+                  and cents(begin) + credit - debit == cents(ending))
+    if not reconciled:
+        issues.append("category summary credits/debits/net do not reconcile to the cent")
+    return {"beginning": begin, "ending": ending, "deposits": credit / 100,
+            "reconciled": bool(reconciled), "issues": list(dict.fromkeys(issues))}
+
+
+def category_daily_balances(text: str, start: dt.date, end: dt.date, ending):
+    """Sparse DAILY BALANCE SUMMARY dates remain unknown, never zero-filled."""
+    header = re.search(r"DAILY\s+BALANCE\s+SUMMARY", text, re.I)
+    if not header:
+        return None, False
+    pairs = {}
+    conflict = False
+    for mo, day, year, amount in re.findall(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{2,4})\s+(" + MONEY + r")\+?", text[header.end():]):
+        try:
+            date = dt.date(_year(year), int(mo), int(day))
+        except ValueError:
+            conflict = True
+            continue
+        if not start <= date <= end:
+            conflict = True
+            continue
+        value = money(amount)
+        if date in pairs and cents(pairs[date]) != cents(value):
+            conflict = True
+        pairs[date] = value
+    if not pairs or conflict:
+        return None, False
+    complete = (len(pairs) == (end - start).days + 1 and ending is not None
+                and end in pairs and cents(pairs[end]) == cents(ending))
+    return sum(value < 0 for value in pairs.values()), complete
 
 
 def _activity_value(text: str, label: str) -> float | None:
@@ -691,6 +783,18 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
     else:
         daily = parse_daily_table(text, st.start, st.end)
         nd, complete = negative_days(txns, daily, begin, st.start, st.end, end_b)
+        summary = category_summary(st.layout or text)
+        if summary is not None:
+            gross = summary["deposits"]
+            financial_reconciled = summary["reconciled"]
+            conf = .99 if financial_reconciled else .75
+            notes = summary["issues"]
+            if financial_reconciled:
+                notes.append("printed category credits/debits/net reconcile to the cent")
+            nd, complete = category_daily_balances(st.layout or text, st.start, st.end, summary["ending"])
+            complete = bool(complete and financial_reconciled)
+            if not complete:
+                notes.append("daily balances incomplete/unknown; negative-day coverage unverified")
     if st.ocr:
         conf = min(conf, 0.8)
         notes.append("read by OCR")
@@ -723,7 +827,7 @@ def _record_rank(r: MonthResult):
 def _same_statement(a: MonthResult, b: MonthResult) -> bool:
     if a.month != b.month or (a.last4 and b.last4 and a.last4 != b.last4):
         return False
-    if a.bank and b.bank and a.bank.strip().lower() != b.bank.strip().lower():
+    if a.bank and b.bank and bank_identity(a.bank) != bank_identity(b.bank):
         return False
     for key in ("period_start", "period_end"):
         av, bv = getattr(a, key, ""), getattr(b, key, "")
@@ -749,6 +853,23 @@ def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
     for i, old in enumerate(results):
         if not _same_statement(old, incoming):
             continue
+        # An explicitly failed secondary AI read is not independent financial
+        # evidence against a cent-reconciled native read of the exact original.
+        # Never apply this across files, accounts, periods, or two valid readers.
+        for native, failed in ((old, incoming), (incoming, old)):
+            exact_source = (bool(native.source_file) and native.source_file == failed.source_file
+                            and bool(native.last4) and native.last4 == failed.last4
+                            and bool(native.bank) and bank_identity(native.bank) == bank_identity(failed.bank)
+                            and bool(native.period_start) and native.period_start == failed.period_start
+                            and bool(native.period_end) and native.period_end == failed.period_end)
+            if (exact_source and native.financial_reconciled is True and native.confidence >= .9
+                    and "read by AI reader" not in native.notes
+                    and failed.financial_reconciled is False and "read by AI reader" in failed.notes):
+                note = "unreconciled secondary AI reading ignored; exact native source reconciles to the cent"
+                if note not in native.notes:
+                    native.notes.append(note)
+                results[i] = native
+                return
         conflict = _facts_conflict(old, incoming)
         # A complete, reconciled native record never loses to a weak fallback.
         winner, other = (incoming, old) if _record_rank(incoming) > _record_rank(old) else (old, incoming)
