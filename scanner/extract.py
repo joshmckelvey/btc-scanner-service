@@ -15,6 +15,7 @@ import pymupdf  # noqa: E402
 
 from .rules import MonthResult, bank_identity, name_match, _readable  # noqa: E402
 from .budget import check, ScanDeadline  # noqa: E402
+from .printed_summary import texas_gulf_summary, wells_combined_summaries  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -74,6 +75,9 @@ def activity_period(text: str) -> tuple[dt.date, dt.date, int] | None:
 
 def find_periods(text: str) -> list[tuple[dt.date, dt.date, int]]:
     """Return (start, end, char_offset) for every statement-period header found."""
+    printed = texas_gulf_summary(text)
+    if printed and printed.get("start") and printed.get("end"):
+        return [(printed["start"], printed["end"], 0)]
     current = activity_period(text)
     if current:
         return [current]
@@ -144,6 +148,8 @@ class Statement:
     ocr: bool = False
     raw: str = ""
     layout: str = ""
+    printed_summary: dict | None = None
+    printed_summary_ocr: bool | None = None
 
 
 def positioned_text(page) -> str:
@@ -244,6 +250,14 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
     for p in pages:
         by_file.setdefault(p.file, []).append(p)
     for fname, pgs in by_file.items():
+        combined = wells_combined_summaries(pgs)
+        if combined is not None:
+            for record in combined:
+                out.append(Statement(fname, record["start"], record["end"], record["text"],
+                                     any(p.ocr for p in pgs), layout=record["text"],
+                                     printed_summary=record["summary"],
+                                     printed_summary_ocr=record["summary_ocr"]))
+            continue
         cur = None
         buf: list[str] = []
         raws: list[str] = []
@@ -269,6 +283,16 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
             inf = infer_period_from_dates(txt)
             if inf:
                 out.append(Statement(fname, inf[0], inf[1], txt, any(p.ocr for p in pgs), "\n".join(p.raw for p in pgs), "\f".join(layouts)))
+    for st in out:
+        if st.printed_summary is not None:
+            continue
+        first_page = next((p for p in pages if p.file == st.file
+                           and texas_gulf_summary(p.layout or p.text) is not None), None)
+        if first_page is not None:
+            summary = texas_gulf_summary(first_page.layout or first_page.text)
+            if (summary.get("start"), summary.get("end")) == (st.start, st.end):
+                st.printed_summary = summary
+                st.printed_summary_ocr = first_page.ocr
     return out
 
 
@@ -727,6 +751,9 @@ def last4(text: str) -> str:
 
 def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
     text = st.text
+    printed_summary = st.printed_summary or texas_gulf_summary(st.layout or text)
+    if printed_summary is not None:
+        return analyze_printed_summary(st, name_candidates, printed_summary)
     ym = f"{st.end.year:04d}-{st.end.month:02d}"
     # statements that start mid-month and end mid-next month: use the month holding most days
     mid = st.start + (st.end - st.start) / 2
@@ -824,6 +851,42 @@ def analyze_statement(st: Statement, name_candidates: list[str]) -> MonthResult:
             and isinstance(nd, int) and not isinstance(nd, bool) and nd >= 0):
         mr.negative_days_verified_minimum = nd
     return mr
+
+
+def analyze_printed_summary(st: Statement, name_candidates: list[str], summary: dict) -> MonthResult:
+    """A cent-exact financial proof is not a complete negative-day proof.
+
+    Combined packs retain separate accounts; single-bank explicit cycles retain
+    irregular boundaries. Do not carry sparse balances or choose repeated dates.
+    """
+    notes = list(summary["issues"])
+    period_ok = (summary.get("start"), summary.get("end")) == (st.start, st.end)
+    reconciled = bool(summary["reconciled"] and period_ok
+                      and summary.get("bank") and summary.get("last4"))
+    if not period_ok:
+        notes.append("printed summary period differs from extracted statement period")
+    if reconciled:
+        notes.append("printed account summary credits/debits/net reconcile to the cent")
+    notes.append("summary-only recovery; no negative-day reconstruction")
+    notes.append("daily balances incomplete/unknown; negative-day coverage unverified")
+    if summary["kind"] == "Wells Fargo combined":
+        notes.append("combined statement account retained separately; no account selection or transfer netting")
+    if summary.get("primary"):
+        notes.append("printed primary account designation; not an account-selection decision")
+    summary_ocr = st.ocr if st.printed_summary_ocr is None else st.printed_summary_ocr
+    if summary_ocr:
+        notes.append("read by OCR")
+    midpoint = st.start + (st.end - st.start) / 2
+    return MonthResult(
+        month=f"{midpoint.year:04d}-{midpoint.month:02d}",
+        gross_deposits=summary.get("deposits"), deposit_count=summary.get("deposit_count"),
+        negative_days=None, negative_days_complete=False,
+        confidence=(.8 if summary_ocr else .99) if reconciled else .6,
+        bank=summary.get("bank", ""), last4=summary.get("last4", ""),
+        holder_text_match=name_match(name_candidates, account_header(st.text)) if name_candidates else "no",
+        account_type="business", notes=notes, period_start=st.start.isoformat(),
+        period_end=st.end.isoformat(), source_file=st.file, financial_reconciled=reconciled,
+    )
 
 
 def _reader_strong(r: MonthResult) -> bool:
@@ -996,6 +1059,27 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
         if "source_file" in MonthResult.__dataclass_fields__ and not row.source_file:
             row.source_file = name
 
+    def failed_card_identity(row):
+        # Exhaustively segmented, reconciled combined summaries establish the
+        # actual account headers. An explicitly failed AI read of a printed
+        # purchase card is not independent evidence of a third deposit account.
+        # Never discard a valid reader, unknown source, period, bank, or account.
+        name = row.source_file
+        native = [r for r in source_results.get(name, [])
+                  if "combined statement account retained separately; no account selection or transfer netting" in r.notes]
+        if (not name or len(native) < 2 or not row.last4
+                or row.financial_reconciled is not False or "read by AI reader" not in row.notes
+                or not all(r.financial_reconciled is True and r.confidence >= .9 for r in native)
+                or row.last4 in {r.last4 for r in native}
+                or not any((bank_identity(row.bank), row.period_start, row.period_end)
+                           == (bank_identity(r.bank), r.period_start, r.period_end) for r in native)):
+            return False
+        source = "\n".join(p.text for p in pages if p.file == name)
+        if not re.search(r"\bCard\s+" + re.escape(row.last4) + r"\b", source, re.I):
+            return False
+        notes.append(f"{name}: failed secondary card-as-account reading ignored; printed account summaries identify deposit accounts")
+        return True
+
     if llm.enabled():
         for name, _ in weak_files():
             try:
@@ -1006,6 +1090,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 lr = llm.extract(alltext, name_candidates)
                 for row in lr:
                     tag_source(row, name)
+                    if failed_card_identity(row):
+                        continue
                     _merge_record(results, row)
                     source_results.setdefault(name, []).append(row)
                 if lr:
@@ -1027,6 +1113,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 for row in vm:
                     if len(selected) == 1:
                         tag_source(row, selected[0][0])
+                    if failed_card_identity(row):
+                        continue
                     _merge_record(results, row)
                     source = getattr(row, "source_file", "")
                     if source:

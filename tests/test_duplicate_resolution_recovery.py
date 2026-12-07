@@ -34,8 +34,8 @@ def pack(**changes):
     return [record(month, **changes) for month in required_months(TODAY)]
 
 
-@pytest.mark.parametrize("counts", [[3, 3, 3, 3], [10, 10, 10, 10], [0, 0, 10, 0]])
-def test_inclusive_monthly_limit_not_aggregate(counts):
+@pytest.mark.parametrize("counts", [[3, 3, 3, 3], [9, 10, 10, 10], [0, 0, 11, 0], [4, 6, 8, 11]])
+def test_average_below_ten_allows_individual_month_over_ten(counts):
     rows = [replace(r, negative_days=n) for r, n in zip(pack(), counts)]
     result = decide(rows, TODAY, [])
     assert result.status == "PASS"
@@ -44,16 +44,16 @@ def test_inclusive_monthly_limit_not_aggregate(counts):
 
 
 @pytest.mark.parametrize("index", range(4))
-def test_eleven_verified_days_in_any_month_fails(index):
-    rows = pack()
+def test_average_at_or_over_ten_fails(index):
+    rows = pack(negative_days=10)
     rows[index].negative_days = 11
     result = decide(rows, TODAY, [])
     assert result.outcome == "DNQ_NEG_DAYS"
     assert result.detail["negative_days_by_month"][rows[index].month] == 11
     screen, message = next_screen(result)
     assert screen == "negative_days"
-    assert "10 or fewer" in message and "each month" in message
-    assert "under 10" not in message
+    assert "average of 10 or more" in message and "below 10" in message
+    assert "each month" not in message
 
 
 def test_unknown_month_not_zero_filled_even_when_known_total_exceeds_ten():
@@ -68,17 +68,17 @@ def test_unknown_month_not_zero_filled_even_when_known_total_exceeds_ten():
 
 def test_per_month_policy_preserves_business_and_revenue_gates():
     assert decide(pack(gross_deposits=4999), TODAY, []).outcome == "DNQ_LOW_REV"
-    assert decide(pack(gross_deposits=5000, negative_days=10), TODAY, []).status == "PASS"
+    assert decide(pack(gross_deposits=5000, negative_days=9), TODAY, []).status == "PASS"
     assert decide(pack(account_type="personal", holder_text_match="no"), TODAY, []).outcome == "DNQ_PERSONAL_BANK"
     assert decide(pack(account_type="unclear"), TODAY, []).status == "REVIEW"
 
 
 def test_synthetic_service_result_retains_monthly_metrics(monkeypatch):
-    rows = pack(negative_days=10)
+    rows = pack(negative_days=9)
     monkeypatch.setattr("scanner.service.scan_files", lambda *args: (rows, [], 0, True, None))
     result = run_scan([], today=TODAY, test=True)
     assert result["status"] == "PASS" and result["is_test"]
-    assert result["negative_days_total"] == 40
+    assert result["negative_days_total"] == 36
     assert result["avg_monthly_deposits"] == 9000
 
 

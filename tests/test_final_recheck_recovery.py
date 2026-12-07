@@ -49,11 +49,11 @@ def test_only_explicit_native_category_boundary_can_supersede_previous_close_err
     assert result.status == ("REVIEW" if conflict else "PASS")
 
 @pytest.mark.parametrize("count", [0,10,11])
-def test_printed_negative_lower_bound_proves_failure_not_approval(count):
+def test_one_month_lower_bound_does_not_prove_pack_average_failure(count):
     rows = pack(); rows[2] = replace(rows[2], negative_days=count, negative_days_complete=False,
                                     negative_days_verified_minimum=count, notes=[CATEGORY, COVERAGE])
     result = decide(rows, TODAY, [])
-    assert result.status == ("FAIL" if count > 10 else "REVIEW")
+    assert result.status == "REVIEW"
     assert result.detail["negative_days_total"] is None
     assert result.detail["negative_days_complete"] is False
 
@@ -78,7 +78,7 @@ def test_native_sparse_daily_parser_attests_only_printed_unique_dates(ocr):
     assert row.negative_days == 11 and row.negative_days_complete is False
     assert row.negative_days_verified_minimum == (None if ocr else 11)
     rows = pack(); rows[0] = replace(row, account_type="business", holder_text_match="yes")
-    assert decide(rows, TODAY, []).status == ("REVIEW" if ocr else "FAIL")
+    assert decide(rows, TODAY, []).status == "REVIEW"
 
 @pytest.mark.parametrize("tail", ["08/01/26 50.00--", "08/01/26 -50.00-", "08/01/26 50.00-+", "08/01/26 51.00-"])
 def test_invalid_or_conflicting_daily_signs_never_attest(tail):

@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 MIN_AVG_DEPOSITS = 5000.0
-MAX_NEG_DAYS_PER_MONTH = 10
+NEG_DAYS_AVERAGE_CUTOFF = 10
 MIN_MONTHS_PRESENT = 3  # ONLY the oldest of four may be absent
 SAFETY_GROSS_ANY_MONTH = 15000.0
 
@@ -203,7 +203,8 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         known = sum(r.negative_days for r in readable.values() if _negative_valid(r))
         d.update(avg_monthly_deposits=round(avg, 2), min_month=round(min(vals), 2), max_month=round(peak, 2),
                  account_type=acct, business_name_match=nm, negative_days_total=known if complete else None,
-                 negative_days_known_total=known, negative_days_complete=complete)
+                 negative_days_known_total=known, negative_days_complete=complete,
+                 negative_days_average=known / len(readable) if complete else None)
         d["negative_days_by_month"] = {m: r.negative_days if _negative_valid(r) else None
                                        for m, r in readable.items()}
 
@@ -230,24 +231,23 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
         if safety:
             return Decision("REVIEW", "REVIEW", "Low average but one $15K+ month; needs a person.", detail=d)
         return Decision("DNQ_LOW_REV", "FAIL", f"Average monthly deposits ${avg:,.0f} is under $5,000.", detail=d)
-    over_limit = {m: r.negative_days for m, r in readable.items()
-                  if _negative_valid(r) and r.negative_days > MAX_NEG_DAYS_PER_MONTH}
-    # Complete coverage is necessary for PASS, but eleven independently printed
-    # negative dates already prove a violation even if other dates are unknown.
+    # Selected actual statement months are the denominator; an absent optional
+    # oldest month is never counted as a zero-negative month. A verified minimum
+    # may prove failure, but can never establish a passing complete average.
+    minimum_total = known
     for month, row in readable.items():
         minimum = row.negative_days_verified_minimum
-        if (row.financial_reconciled is True and row.confidence >= .9
+        if (not _negative_valid(row) and row.financial_reconciled is True and row.confidence >= .9
                 and "printed category credits/debits/net reconcile to the cent" in row.notes
                 and "read by AI reader" not in row.notes and "read by OCR" not in row.notes
                 and minimum == row.negative_days
-                and _negative_valid(replace(row, negative_days=minimum, negative_days_complete=True))
-                and minimum > MAX_NEG_DAYS_PER_MONTH):
-            over_limit[month] = minimum
-    if over_limit:
-        counts = ", ".join(f"{month_label(m)}: {n}" for m, n in sorted(over_limit.items()))
+                and _negative_valid(replace(row, negative_days=minimum, negative_days_complete=True))):
+            minimum_total += minimum
+    if minimum_total >= NEG_DAYS_AVERAGE_CUTOFF * len(readable):
         return Decision("DNQ_NEG_DAYS", "FAIL",
-                        f"Verified negative-balance days exceed {MAX_NEG_DAYS_PER_MONTH} in a month ({counts}); "
-                        f"the limit is {MAX_NEG_DAYS_PER_MONTH} or fewer in each month.", detail=d)
+                        f"Verified negative-balance days average at least {NEG_DAYS_AVERAGE_CUTOFF} "
+                        f"per statement month across {len(readable)} months; the average must be below "
+                        f"{NEG_DAYS_AVERAGE_CUTOFF}.", detail=d)
     if not complete:
         return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)
     msg = "Pass" if not missing else "Pass with only the oldest month missing: " + month_label(missing[0])

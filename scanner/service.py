@@ -103,8 +103,8 @@ def next_screen(dec, notes=()):
     if o == "DNQ_LOW_REV":
         return "under_5k", "Unfortunately, we can't help you right now. Our minimum for business financing is $5,000 in monthly revenue."
     if o == "DNQ_NEG_DAYS":
-        return "negative_days", ("Unfortunately, we can't help you right now. At least one statement month shows more than 10 days "
-                                 "with a negative balance. Our limit is 10 or fewer negative-balance days in each month.")
+        return "negative_days", ("Unfortunately, we can't help you right now. Your statements show an average of 10 or more "
+                                 "negative-balance days per month. The average must be below 10.")
     reader_failed = any(any(word in str(note).lower() for word in ("timeout", "deadline", "ocr off", "ocr unavailable", "reader failed")) for note in notes)
     if reader_failed and not d.get("months_found"):
         return "review", "Thank you, we received your documents. A team member will review them and follow up."
