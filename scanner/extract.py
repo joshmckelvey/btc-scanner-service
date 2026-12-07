@@ -17,6 +17,7 @@ from .rules import MonthResult, bank_identity, name_match, _readable  # noqa: E4
 from .budget import check, ScanDeadline  # noqa: E402
 from .printed_summary import texas_gulf_summary, wells_combined_summaries  # noqa: E402
 from .bank_daily import gulf_daily  # noqa: E402
+from .native_account_summary import read_account_summary_file  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -1067,13 +1068,14 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
             limited_files.add(name)
         pages += p
         notes += n
-        sts = split_statements(p)
-        found_statement = found_statement or bool(sts)
+        native = read_account_summary_file(p, name_candidates)
+        sts = split_statements(p) if native is None else []
+        found_statement = found_statement or bool(sts) or bool(native)
         # Analyze the bounded text just read now, so a later OCR/provider timeout
         # cannot throw away already-readable files. No additional pages or I/O.
-        for st in sts:
-            result = analyze_statement(st, name_candidates)
-            if st.file in limited_files:
+        file_results = native if native is not None else [analyze_statement(st, name_candidates) for st in sts]
+        for result in file_results:
+            if name in limited_files:
                 result.negative_days_complete = False
                 if result.negative_days == 0:
                     result.negative_days = None
