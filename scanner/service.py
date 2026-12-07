@@ -115,18 +115,45 @@ def next_screen(dec, notes=()):
     return "review", "Thank you, we received your documents. A team member will review them and follow up."
 
 
+def evidence_rows(months):
+    return [{"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits,
+             "deposit_count": m.deposit_count, "negative_days": m.negative_days,
+             "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
+             "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type,
+             "name_match": m.holder_text_match, "notes": list(m.notes),
+             "period_start": m.period_start, "period_end": m.period_end, "source_file": m.source_file,
+             "financial_reconciled": m.financial_reconciled,
+             "negative_days_verified_minimum": m.negative_days_verified_minimum,
+             "printed_primary": m.printed_primary, "activity_verified": m.activity_verified,
+             "beginning_balance": m.beginning_balance, "ending_balance": m.ending_balance,
+             "native_combined": m.native_combined}
+            for m in sorted(months, key=lambda r: (r.month, -r.confidence))]
+
+
 def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_name: str = "", dba: str = "",
              owner_name: str = "", today: dt.date | None = None, test: bool = False, debug: bool = False,
-             deadline: float | None = None) -> dict:
+             deadline: float | None = None, progress=None) -> dict:
     t0 = time.time()
     today = today or dt.datetime.now(ZoneInfo("America/New_York")).date()
     from .rules import norm_name
     own = norm_name(owner_name)
     # a "business name" that is just the owner's own name proves nothing about a personal account
     names = [n for n in (business_name, dba) if n and n.strip() and norm_name(n) != own]
+    def checkpoint(months, notes, unreadable, found, usage):
+        # Publish a fresh JSON-shaped snapshot; subsequent worker merges cannot
+        # mutate it. An outer deadline always returns REVIEW, never partial PASS.
+        dec = decide(months, today, names, unreadable, found)
+        result = review_result(application_id, test, "Scan timed out; readable evidence preserved for manual review.", "scan_timeout")
+        result.update(dec.detail)
+        result.update(months=evidence_rows(months), file_notes=list(notes), unreadable_files=unreadable,
+                      partial_result=True, months_uploaded=sorted({m.month for m in months if m.gross_deposits is not None and m.confidence >= .6}))
+        progress(result)
     try:
         with request_budget(120.0, deadline):
-            months, notes, unreadable, found, usage = scan_files(files, names, OCR)
+            if progress is None:
+                months, notes, unreadable, found, usage = scan_files(files, names, OCR)
+            else:
+                months, notes, unreadable, found, usage = scan_files(files, names, OCR, progress=checkpoint)
         dec = decide(months, today, names, unreadable, found)
         uploaded = sorted({m.month for m in months if m.gross_deposits is not None and m.confidence >= 0.6})
         dec.detail["months_uploaded"] = uploaded
@@ -135,14 +162,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         return review_result(application_id, test, "Scanner error; saved for manual review.", type(e).__name__,
                              elapsed_ms=int((time.time() - t0) * 1000))
     screen, screen_msg = next_screen(dec, notes)
-    rows = []
-    for m in sorted(months, key=lambda r: (r.month, -r.confidence)):
-        rows.append({"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits, "deposit_count": m.deposit_count,
-                     "negative_days": m.negative_days, "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
-                     "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type, "name_match": m.holder_text_match, "notes": m.notes,
-                     "period_start": m.period_start, "period_end": m.period_end, "source_file": m.source_file,
-                     "financial_reconciled": m.financial_reconciled,
-                     "negative_days_verified_minimum": m.negative_days_verified_minimum})
+    rows = evidence_rows(months)
     return {
         "application_id": application_id, "status": dec.status, "outcome": dec.outcome, "message": dec.message,
         "next_screen": screen, "screen_message": screen_msg,

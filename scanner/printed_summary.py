@@ -101,7 +101,8 @@ def texas_gulf_summary(text):
     except ValueError:
         issues.append("printed summary explicit period or day count invalid")
     values.update(beginning=_cents(previous[1]), deposits=_cents(credits[2]),
-                  debits=_cents(debits[2]), ending=_cents(end[1]), deposit_count=int(credits[1]))
+                  debits=_cents(debits[2]), ending=_cents(end[1]), deposit_count=int(credits[1]),
+                  debit_count=int(debits[1]))
     if (values["deposits"] < 0 or values["debits"] < 0
             or (int(credits[1]) == 0 and values["deposits"] != 0)
             or (int(debits[1]) == 0 and values["debits"] != 0)):
@@ -206,6 +207,13 @@ def wells_combined_summaries(pages):
             values["primary"] = True
         summary = _finish(values, issues)
         text = "Wells Fargo\n" + header[0] + "\n" + block
+        next_account_page = min((entry[0] for entry in entries if entry[0] > page_no),
+                                default=max(p.page for p in pages) + 1)
+        account_pages = [p for p in pages if page_no <= p.page < next_account_page]
+        # Retain original numeric columns and continuation pages, never another
+        # account's activity. Summary title remains separate from counterparties.
+        activity_layout = "\f".join(p.layout or p.text for p in account_pages)
         records.append({"start": start, "end": finish, "text": text, "summary": summary,
-                        "summary_ocr": page.ocr})
+                        "summary_ocr": page.ocr, "layout": activity_layout,
+                        "activity_ocr": any(p.ocr for p in account_pages)})
     return records

@@ -16,6 +16,7 @@ import pymupdf  # noqa: E402
 from .rules import MonthResult, bank_identity, name_match, _readable  # noqa: E402
 from .budget import check, ScanDeadline  # noqa: E402
 from .printed_summary import texas_gulf_summary, wells_combined_summaries  # noqa: E402
+from .bank_daily import gulf_daily  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -150,6 +151,7 @@ class Statement:
     layout: str = ""
     printed_summary: dict | None = None
     printed_summary_ocr: bool | None = None
+    native_layout: str = ""
 
 
 def positioned_text(page) -> str:
@@ -254,7 +256,7 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
         if combined is not None:
             for record in combined:
                 out.append(Statement(fname, record["start"], record["end"], record["text"],
-                                     any(p.ocr for p in pgs), layout=record["text"],
+                                     record["activity_ocr"], layout=record["layout"],
                                      printed_summary=record["summary"],
                                      printed_summary_ocr=record["summary_ocr"]))
             continue
@@ -293,6 +295,8 @@ def split_statements(pages: list[PageText]) -> list[Statement]:
             if (summary.get("start"), summary.get("end")) == (st.start, st.end):
                 st.printed_summary = summary
                 st.printed_summary_ocr = first_page.ocr
+                st.native_layout = "\f".join(p.layout or p.text for p in pages
+                                            if p.file == st.file and not p.ocr)
     return out
 
 
@@ -487,8 +491,8 @@ def parse_wells_transactions(text: str, start: dt.date, end: dt.date, begin, end
             continue
         if not active:
             continue
-        crh = re.search(r"\bAdditions\b", line, re.I)
-        dbh = re.search(r"\bSubtractions\b", line, re.I)
+        crh = re.search(r"\b(?:Additions|Credits)\b", line, re.I)
+        dbh = re.search(r"\b(?:Subtractions|Debits)\b", line, re.I)
         blh = re.search(r"\bbalance\b", line, re.I)
         if crh and dbh and blh and crh.end() < dbh.end() < blh.end():
             anchors = (crh.end(), dbh.end(), blh.end())
@@ -526,10 +530,12 @@ def parse_wells_transactions(text: str, start: dt.date, end: dt.date, begin, end
                 issues.append("duplicate amount in transaction column")
             pending[col + 1] = money(m[0])
     finish()
-    wd = _activity_value(text, r"Withdrawals\s*/\s*Subtractions")
+    wd = _activity_value(text, r"Withdrawals\s*/\s*(?:Subtractions|Debits)")
     wd = abs(wd) if wd is not None else None
     cr_total = sum(cents(t[1]) for t in txns if t[1] > 0)
     db_total = -sum(cents(t[1]) for t in txns if t[1] < 0)
+    if any(a[0] > b[0] for a, b in zip(txns, txns[1:])):
+        issues.append("transaction posting dates not chronological")
     reconciled = bool(txns) and not issues and None not in (begin, end_bal, printed, wd)
     if reconciled:
         reconciled = (cr_total == cents(printed) and db_total == cents(wd)
@@ -537,6 +543,9 @@ def parse_wells_transactions(text: str, start: dt.date, end: dt.date, begin, end
     if table_totals and any((cents(a), cents(b)) != (cr_total, db_total) for a, b in table_totals):
         reconciled = False
         issues.append("transaction-table totals differ")
+    if len(table_totals) != 1:
+        reconciled = False
+        issues.append("missing or duplicate transaction-table totals")
     daily = {}
     run = cents(begin) if begin is not None else None
     for i, (d, amount, bal, _) in enumerate(txns):
@@ -867,8 +876,31 @@ def analyze_printed_summary(st: Statement, name_candidates: list[str], summary: 
         notes.append("printed summary period differs from extracted statement period")
     if reconciled:
         notes.append("printed account summary credits/debits/net reconcile to the cent")
-    notes.append("summary-only recovery; no negative-day reconstruction")
-    notes.append("daily balances incomplete/unknown; negative-day coverage unverified")
+    nd, complete = None, False
+    activity_verified = False
+    summary_ocr = st.ocr if st.printed_summary_ocr is None else st.printed_summary_ocr
+    if reconciled and not summary_ocr:
+        if summary["kind"] == "Wells Fargo combined":
+            txns, daily, activity_verified, complete, issues = parse_wells_transactions(
+                st.layout, st.start, st.end, summary["beginning"], summary["ending"], summary["deposits"])
+            complete = complete and not st.ocr
+            activity_verified = activity_verified and not st.ocr
+            notes.extend(issues)
+            if complete:
+                nd, complete = negative_days([], daily, summary["beginning"], st.start, st.end, summary["ending"])
+                notes.append("complete bank activity/totals and every printed EOD reconcile; non-posting days retain verified ledger balance")
+        elif summary["kind"] == "Texas Gulf Bank":
+            proof = gulf_daily(st.native_layout or (st.layout if not st.ocr else "") or
+                               (st.text if not st.ocr else ""), st.start, st.end, summary)
+            nd, complete = proof["negative_days"], proof["complete"]
+            activity_verified = complete
+            notes.extend(proof["issues"])
+            if complete:
+                notes.append("complete bank activity counts/credits/debits/checks and daily corroboration reconcile to the cent; non-posting days retain verified ledger balance")
+                if proof["repeated_dates"]:
+                    notes.append("printed repeated daily dates independently resolved by exhaustive transaction ledger: " + ", ".join(proof["repeated_dates"]))
+    if not complete:
+        notes.append("daily balances incomplete/unknown; negative-day coverage unverified")
     if summary["kind"] == "Wells Fargo combined":
         notes.append("combined statement account retained separately; no account selection or transfer netting")
     if summary.get("primary"):
@@ -880,12 +912,16 @@ def analyze_printed_summary(st: Statement, name_candidates: list[str], summary: 
     return MonthResult(
         month=f"{midpoint.year:04d}-{midpoint.month:02d}",
         gross_deposits=summary.get("deposits"), deposit_count=summary.get("deposit_count"),
-        negative_days=None, negative_days_complete=False,
+        negative_days=nd, negative_days_complete=complete,
         confidence=(.8 if summary_ocr else .99) if reconciled else .6,
         bank=summary.get("bank", ""), last4=summary.get("last4", ""),
         holder_text_match=name_match(name_candidates, account_header(st.text)) if name_candidates else "no",
         account_type="business", notes=notes, period_start=st.start.isoformat(),
         period_end=st.end.isoformat(), source_file=st.file, financial_reconciled=reconciled,
+        printed_primary=summary.get("primary") is True,
+        beginning_balance=summary.get("beginning"), ending_balance=summary.get("ending"),
+        native_combined=summary["kind"] == "Wells Fargo combined",
+        activity_verified=activity_verified,
     )
 
 
@@ -994,7 +1030,7 @@ def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
     results.append(incoming)
 
 
-def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_fn=None):
+def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_fn=None, progress=None):
     from . import llm, vision
     unique, seen = [], set()
     for name, data in files:
@@ -1044,6 +1080,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 result.notes.append("incomplete file read; needs review")
             source_results.setdefault(name, []).append(result)
             _merge_record(results, result)
+        if progress is not None:
+            progress(results, notes, len(unreadable_files), found_statement, None)
 
     def weak_files():
         weak = []
@@ -1094,6 +1132,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                         continue
                     _merge_record(results, row)
                     source_results.setdefault(name, []).append(row)
+                if progress is not None:
+                    progress(results, notes, len(unreadable_files), found_statement or bool(results), None)
                 if lr:
                     unreadable_files.discard(name)
                     notes.append(f"{name}: LLM fallback used")

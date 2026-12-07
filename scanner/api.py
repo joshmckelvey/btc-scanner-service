@@ -139,9 +139,13 @@ async def _execute(blobs, kw, deadline, job_id=None, debug=False):
     if job_id and job_id in _jobs:
         _jobs[job_id]["state"] = "running"
 
+    latest = []
+    def preserve(result):
+        latest[:] = [result]
+
     def work():
         try:
-            return run_scan(blobs, *kw, debug=debug, deadline=deadline)
+            return run_scan(blobs, *kw, debug=debug, deadline=deadline, progress=preserve)
         finally:
             blobs.clear()
 
@@ -153,7 +157,7 @@ async def _execute(blobs, kw, deadline, job_id=None, debug=False):
     try:
         return await asyncio.wait_for(asyncio.shield(future), max(0.001, deadline - time.monotonic()))
     except asyncio.TimeoutError:
-        return _timeout_result(kw[0], kw[5])
+        return latest[0] if latest else _timeout_result(kw[0], kw[5])
     except Exception as error:
         return review_result(kw[0], kw[5], error=type(error).__name__)
 

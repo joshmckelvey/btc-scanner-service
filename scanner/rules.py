@@ -77,6 +77,11 @@ class MonthResult:
     source_file: str = ""
     financial_reconciled: bool | None = None
     negative_days_verified_minimum: int | None = None
+    printed_primary: bool = False
+    beginning_balance: float | None = None
+    ending_balance: float | None = None
+    native_combined: bool = False
+    activity_verified: bool = False
 
 
 @dataclass
@@ -127,8 +132,66 @@ def _same_values(a: MonthResult, b: MonthResult) -> bool:
             (not (a.negative_days_complete and b.negative_days_complete) or a.negative_days == b.negative_days))
 
 
+def primary_account_selection(months: list[MonthResult]):
+    """Only a bank-designated primary with exhaustive continuous native evidence.
+
+    Never rank accounts by credits, balances, or negative days. Both checking
+    accounts remain in raw evidence; selecting one never aggregates transfers.
+    """
+    if len(months) < 6 or not all(r.native_combined and r.activity_verified
+            and r.financial_reconciled is True and r.confidence >= .9
+            and r.holder_text_match == 'yes' and r.account_type == 'business'
+            and r.last4 and r.bank and _negative_valid(r) for r in months):
+        return None
+    if any(note.startswith('review conflict:') and note !=
+           'review conflict: multiple accounts or statement periods for one month'
+           for row in months for note in row.notes):
+        return None
+    groups = {}
+    for r in months:
+        groups.setdefault(r.month, []).append(r)
+    if len(groups) < 3:
+        return None
+    accounts = None
+    primary = None
+    ordered = []
+    for month in sorted(groups):
+        rows = groups[month]
+        ids = {(bank_identity(r.bank), r.last4) for r in rows}
+        chosen = [r for r in rows if r.printed_primary]
+        if (len(ids) != len(rows) or len(ids) < 2 or len(chosen) != 1
+                or len({(r.source_file, r.period_start, r.period_end) for r in rows}) != 1):
+            return None
+        p = (bank_identity(chosen[0].bank), chosen[0].last4)
+        if (accounts is not None and ids != accounts) or (primary is not None and primary != p):
+            return None
+        accounts, primary = ids, p
+        ordered.append(rows)
+    for previous, current in zip(ordered, ordered[1:]):
+        for row in current:
+            old = next(r for r in previous if (bank_identity(r.bank), r.last4) == (bank_identity(row.bank), row.last4))
+            try:
+                if (dt.date.fromisoformat(old.period_end) + dt.timedelta(days=1)
+                        != dt.date.fromisoformat(row.period_start)):
+                    return None
+            except ValueError:
+                return None
+            if (not _finite(old.ending_balance) or not _finite(row.beginning_balance)
+                    or abs(old.ending_balance - row.beginning_balance) > .001):
+                return None
+    selected = [r for r in months if (bank_identity(r.bank), r.last4) == primary]
+    return selected, {'policy': 'printed primary account; all supplied combined accounts reconcile and continue across cycles',
+                      'bank': selected[0].bank, 'account_last4': primary[1],
+                      'other_accounts': sorted(a[1] for a in accounts if a != primary),
+                      'other_account_flags_preserved': True,
+                      'internal_transfers': 'not aggregated; selected-account printed gross credits are not independently verified external revenue'}
+
+
 def resolve_months(months: list[MonthResult]) -> tuple[dict[str, MonthResult], list[str]]:
     """Deduplicate evidence, never silently select one of several accounts/periods."""
+    selection = primary_account_selection(months)
+    if selection:
+        months = selection[0]
     groups = {}
     for r in months:
         if _readable(r):
@@ -138,7 +201,9 @@ def resolve_months(months: list[MonthResult]) -> tuple[dict[str, MonthResult], l
         # A proven native read can supersede a weak fallback for the same account/period.
         rows = sorted(rows, key=lambda r: (r.financial_reconciled is True, r.confidence, r.negative_days_complete), reverse=True)
         first = rows[0]
-        conflict = any(any(note.startswith("review conflict:") for note in row.notes) for row in rows)
+        conflict = any(any(note.startswith("review conflict:") and not (selection and note ==
+                           "review conflict: multiple accounts or statement periods for one month")
+                           for note in row.notes) for row in rows)
         for other in rows[1:]:
             same_account = bank_identity(first.bank) == bank_identity(other.bank) and first.last4 == other.last4
             same_period = (first.period_start, first.period_end) == (other.period_start, other.period_end)
@@ -181,6 +246,9 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
     d = {"required_months": req, "accepted_windows": accepted_windows(today), "months_found": [m for m in req if m in coverage],
          "months_missing": missing, "avg_monthly_deposits": None, "negative_days_total": None,
          "negative_days_complete": False, "account_type": None}
+    selection = primary_account_selection(months)
+    if selection:
+        d['account_selection'] = selection[1]
     if any(m in req for m in conflicts):
         d["conflicting_months"] = [m for m in req if m in conflicts]
         return Decision("REVIEW", "REVIEW", "Conflicting or multiple account statements need a person to reconcile them.", detail=d)
