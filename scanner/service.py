@@ -103,8 +103,8 @@ def next_screen(dec, notes=()):
     if o == "DNQ_LOW_REV":
         return "under_5k", "Unfortunately, we can't help you right now. Our minimum for business financing is $5,000 in monthly revenue."
     if o == "DNQ_NEG_DAYS":
-        return "negative_days", ("Unfortunately, we can't help you right now. Your statements show an average of 10 or more "
-                                 "negative-balance days per month. The average must be below 10.")
+        return "negative_days", ("Unfortunately, we can't help you right now. Your statements show an average of more than 15 "
+                                 "negative-balance days per month. The average must be no more than 15.")
     reader_failed = any(any(word in str(note).lower() for word in ("timeout", "deadline", "ocr off", "ocr unavailable", "reader failed")) for note in notes)
     if reader_failed and not d.get("months_found"):
         return "review", "Thank you, we received your documents. A team member will review them and follow up."
@@ -116,7 +116,12 @@ def next_screen(dec, notes=()):
 
 
 def evidence_rows(months):
-    return [{"month": m.month, "label": month_label(m.month), "gross_deposits": m.gross_deposits,
+    def label(month):
+        try:
+            return month_label(month)
+        except (ValueError, TypeError, AttributeError):
+            return "Unconfirmed statement period"
+    return [{"month": m.month, "label": label(m.month), "gross_deposits": m.gross_deposits,
              "deposit_count": m.deposit_count, "negative_days": m.negative_days,
              "negative_days_complete": m.negative_days_complete, "confidence": m.confidence,
              "bank": m.bank, "account_last4": m.last4, "account_type": m.account_type,
@@ -126,7 +131,8 @@ def evidence_rows(months):
              "negative_days_verified_minimum": m.negative_days_verified_minimum,
              "printed_primary": m.printed_primary, "activity_verified": m.activity_verified,
              "beginning_balance": m.beginning_balance, "ending_balance": m.ending_balance,
-             "native_combined": m.native_combined}
+             "native_combined": m.native_combined,
+             "native_periods_complete": getattr(m, "native_periods_complete", False) is True}
             for m in sorted(months, key=lambda r: (r.month, -r.confidence))]
 
 

@@ -18,6 +18,8 @@ from .budget import check, ScanDeadline  # noqa: E402
 from .printed_summary import texas_gulf_summary, wells_combined_summaries  # noqa: E402
 from .bank_daily import gulf_daily  # noqa: E402
 from .native_account_summary import read_account_summary_file  # noqa: E402
+from .native_category_activity import read_category_activity_file  # noqa: E402
+from .native_chase import read_account_summary_file as read_chase_file  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -1016,6 +1018,9 @@ def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
         for note in other.notes:
             if note.startswith("review conflict:") and note not in winner.notes:
                 winner.notes.append(note)
+        if getattr(other, "native_terminal_conflict", False):
+            winner.native_terminal_conflict = True
+            winner.native_periods_complete = False
         results[i] = winner
         return
     # Distinct accounts/periods remain separate, with an explicit review flag.
@@ -1046,6 +1051,7 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
     notes: list[str] = []
     unreadable_files: set[str] = set()
     limited_files: set[str] = set()
+    terminal_native_files: set[str] = set()
     results: list[MonthResult] = []
     source_results: dict[str, list[MonthResult]] = {}
     found_statement = False
@@ -1069,6 +1075,21 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
         pages += p
         notes += n
         native = read_account_summary_file(p, name_candidates)
+        if native is None:
+            native = read_category_activity_file(p, name_candidates)
+            if native is None:
+                native = read_chase_file(p, name_candidates)
+            if native is not None:
+                terminal_native_files.add(name)
+                if not native:
+                    native = [MonthResult(month="", gross_deposits=None, source_file=name,
+                        notes=["review conflict: recognized native file has no complete statement"])]
+                complete = name not in limited_files and all(
+                    _reader_strong(row) and row.financial_reconciled is True and row.activity_verified
+                    and row.confidence >= .9 for row in native)
+                for row in native:
+                    row.native_periods_complete = complete
+                    row.native_terminal_conflict = not complete
         sts = split_statements(p) if native is None else []
         found_statement = found_statement or bool(sts) or bool(native)
         # Analyze the bounded text just read now, so a later OCR/provider timeout
@@ -1088,8 +1109,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
     def weak_files():
         weak = []
         for name, data in files:
-            if name in limited_files:
-                continue  # Do not bypass page/deadline limits through another reader.
+            if name in limited_files or name in terminal_native_files:
+                continue  # Never bypass resource limits or a terminal structural read.
             rows = source_results.get(name, [])
             if not rows or any(not _reader_strong(r) for r in rows):
                 weak.append((name, data))

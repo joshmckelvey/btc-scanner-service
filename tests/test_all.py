@@ -35,7 +35,8 @@ def test_boundaries():
     assert decide(ms, TODAY, ["x"]).outcome == "PASS"  # average 2.5
     ms[0].negative_days = 11
     assert decide(ms, TODAY, ["x"]).outcome == "PASS"  # average 2.75
-    assert decide(mk([6000] * 4, negative_days=10), TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"
+    assert decide(mk([6000] * 4, negative_days=15), TODAY, ["x"]).outcome == "PASS"
+    assert decide(mk([6000] * 4, negative_days=16), TODAY, ["x"]).outcome == "DNQ_NEG_DAYS"
     assert decide(mk([8000] * 3), TODAY, ["x"]).outcome == "MISSING_ITEMS"  # newest missing is NOT optional
     d = decide(mk([8000] * 4)[1:], TODAY, ["x"]); assert d.outcome == "PASS" and "oldest" in d.message.lower()
     assert decide(mk([8000] * 2), TODAY, ["x"]).outcome == "MISSING_ITEMS"

@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 MIN_AVG_DEPOSITS = 5000.0
-NEG_DAYS_AVERAGE_CUTOFF = 10
+NEG_DAYS_AVERAGE_CUTOFF = 15
 MIN_MONTHS_PRESENT = 3  # ONLY the oldest of four may be absent
 SAFETY_GROSS_ANY_MONTH = 15000.0
 
@@ -249,6 +249,9 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
     selection = primary_account_selection(months)
     if selection:
         d['account_selection'] = selection[1]
+    if any(getattr(row, "native_terminal_conflict", False) for row in months):
+        d["native_reader_incomplete"] = True
+        return Decision("REVIEW", "REVIEW", "A supplied native statement is incomplete or conflicting; a person must review it.", detail=d)
     if any(m in req for m in conflicts):
         d["conflicting_months"] = [m for m in req if m in conflicts]
         return Decision("REVIEW", "REVIEW", "Conflicting or multiple account statements need a person to reconcile them.", detail=d)
@@ -311,10 +314,10 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
                 and minimum == row.negative_days
                 and _negative_valid(replace(row, negative_days=minimum, negative_days_complete=True))):
             minimum_total += minimum
-    if minimum_total >= NEG_DAYS_AVERAGE_CUTOFF * len(readable):
+    if minimum_total > NEG_DAYS_AVERAGE_CUTOFF * len(readable):
         return Decision("DNQ_NEG_DAYS", "FAIL",
-                        f"Verified negative-balance days average at least {NEG_DAYS_AVERAGE_CUTOFF} "
-                        f"per statement month across {len(readable)} months; the average must be below "
+                        f"Verified negative-balance days average more than {NEG_DAYS_AVERAGE_CUTOFF} "
+                        f"per statement month across {len(readable)} months; the average must be no more than "
                         f"{NEG_DAYS_AVERAGE_CUTOFF}.", detail=d)
     if not complete:
         return Decision("REVIEW", "REVIEW", "Daily balances could not be fully read to count negative days.", detail=d)

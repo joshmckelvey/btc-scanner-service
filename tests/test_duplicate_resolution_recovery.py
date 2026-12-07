@@ -44,15 +44,15 @@ def test_average_below_ten_allows_individual_month_over_ten(counts):
 
 
 @pytest.mark.parametrize("index", range(4))
-def test_average_at_or_over_ten_fails(index):
-    rows = pack(negative_days=10)
-    rows[index].negative_days = 11
+def test_average_over_fifteen_fails(index):
+    rows = pack(negative_days=15)
+    rows[index].negative_days = 16
     result = decide(rows, TODAY, [])
     assert result.outcome == "DNQ_NEG_DAYS"
-    assert result.detail["negative_days_by_month"][rows[index].month] == 11
+    assert result.detail["negative_days_by_month"][rows[index].month] == 16
     screen, message = next_screen(result)
     assert screen == "negative_days"
-    assert "average of 10 or more" in message and "below 10" in message
+    assert "average of more than 15" in message and "no more than 15" in message
     assert "each month" not in message
 
 
