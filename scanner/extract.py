@@ -21,6 +21,7 @@ from .native_account_summary import read_account_summary_file  # noqa: E402
 from .native_category_activity import read_category_activity_file  # noqa: E402
 from .native_chase import read_account_summary_file as read_chase_file  # noqa: E402
 from .native_cover_summary import read_cover_summary_file  # noqa: E402
+from .native_counted_cycle import read_counted_cycle_file  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -1061,6 +1062,7 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
             check()
         except ScanDeadline:
             notes.extend(f"{n}: reader timeout (scan budget exhausted)" for n, _ in files[index:])
+            limited_files.update(n for n, _ in files[index:])
             break
         low = name.lower()
         if data[:5] == b"%PDF-" or low.endswith(".pdf"):
@@ -1082,6 +1084,8 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 native = read_category_activity_file(p, name_candidates)
             if native is None:
                 native = read_chase_file(p, name_candidates)
+            if native is None:
+                native = read_counted_cycle_file(p, name_candidates)
             if native is not None:
                 terminal_native_files.add(name)
                 if not native:
@@ -1234,4 +1238,10 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 notes.append("AI reader timeout")
             except Exception:
                 notes.append("AI reader fallback failed")
+    for name, _ in files:
+        if (name not in limited_files and not source_results.get(name)
+                and not any(row.source_file == name for row in results)):
+            unreadable_files.add(name)
+    if limited_files:
+        notes.append("Reader coverage incomplete: supplied pages exceeded reader limits or time budget")
     return results, notes, len(unreadable_files), found_statement or bool(results), usage

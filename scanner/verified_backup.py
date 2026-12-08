@@ -72,9 +72,12 @@ never paraphrase or manufacture a quote. Missing identity is uncertain, not gues
 Summary/daily/transaction row quotes must be a single printed row, not a whole
 page, maximum 600 characters. table_heading_quote must quote the actual printed
 Daily/Ending/Ledger Balances heading; omit only for fragments with no daily rows.
-If no printed daily table exists, daily_balances=[] and balance_evidence=null;
-provide the complete quoted transaction ledger and bank-printed count evidence
-instead. No daily table and no verifiable complete ledger means needs review.
+If no printed daily rows exist on the ACTUAL pages in THIS group,
+daily_balances=[] and balance_evidence=null. Summary-only, header-only and
+disclosure-only groups are valid: do not mark them partial merely because
+balance tables or other transactions occur on later physical pages. Extract
+only current-group facts; complete financial proof is checked after ALL groups.
+Provide current-group quoted ledger rows/count evidence only when present.
 If a transaction row does not literally print credit/debit, direction_quote MUST
 quote its actual printed credit/debit section or column heading on its source page.
 Bank means the institution, NOT its account product. Account holders/DBAs and
@@ -182,6 +185,12 @@ def _group_issue(data: dict, numbers: list[int], context: dict[int, str | None])
     for statement in statements:
         if not isinstance(statement, dict):
             return "invalid_response"
+        # Optional, unused ledger fields are commonly emitted as JSON null.
+        # Omit only an entirely empty pair; nonempty or claimed evidence still
+        # has to pass the full ledger contract below.
+        if statement.get("transaction_rows") in (None, []) and statement.get("transaction_evidence") is None:
+            statement.pop("transaction_rows", None)
+            statement.pop("transaction_evidence", None)
         start, end = _date(statement.get("period_start")), _date(statement.get("period_end"))
         if not start or not end or not 20 <= (end - start).days + 1 <= 35:
             return "invalid_period"
@@ -218,7 +227,8 @@ def _group_issue(data: dict, numbers: list[int], context: dict[int, str | None])
                 elif not _date(row.get("date")) or not _amount(row.get("balance")):
                     return "invalid_rows"
         evidence = statement.get("balance_evidence")
-        if evidence is None and not statement["daily_balances"] and "transaction_evidence" in statement:
+        if evidence is None and not statement["daily_balances"]:
+            statement.setdefault("balance_evidence", None)
             evidence = {}
         elif (not isinstance(evidence, dict) or evidence.get("basis") != "printed_daily"
               or evidence.get("all_rows_extracted") is not True
@@ -296,8 +306,8 @@ def _prepare(name, data, page_remaining, deadline, supplied_texts) -> _File:
             item.reasons.add("unsupported_file")
             return item
         if supplied_texts is not None:
-            item.texts = {p: text for p, text in supplied_texts.items()
-                          if isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= item.total and isinstance(text, str)}
+            item.texts.update({p: text for p, text in supplied_texts.items()
+                              if isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= item.total and isinstance(text, str)})
         if item.source.incomplete or len(item.source.pages) != item.total:
             item.reasons.add("preparation_incomplete")
     except Exception:
@@ -334,6 +344,18 @@ def _parts(item: _File, pages) -> tuple[list[dict], dict[int, str | None]]:
     return parts, supplied
 
 
+def _equivalent_headers(left, right, item):
+    """Both alternate physical quotes must independently prove one identity."""
+    try:
+        from .verified_evidence import _identity
+        identities = [_identity(statement, item.texts, set(item.texts),
+                                _date(statement["period_start"]), _date(statement["period_end"]))
+                      for statement in (left, right)]
+        return identities[0] == identities[1]
+    except (ImportError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _merge(item: _File) -> dict:
     """File-scoped cycle/last4 identity; conflicts cannot be silently superseded."""
     merged = {}
@@ -348,6 +370,7 @@ def _merge(item: _File) -> dict:
             target = merged[key]
             same_proof = all(target[k] == fragment[k] for k in ("bank_quote", "account_quote", "holder_quote", "period_quote"))
             identical_header = same_proof and target["product_quote"] == fragment["product_quote"]
+            equivalent = not identical_header and _equivalent_headers(target, fragment, item)
             for field_name, quote_name in (("bank", "bank_quote"), ("account_product", "product_quote")):
                 if target[field_name] != fragment[field_name]:
                     quote = target[quote_name]["text"].strip()
@@ -355,12 +378,12 @@ def _merge(item: _File) -> dict:
                         target[field_name] = quote
                     else:
                         item.reasons.add("identity_conflict")
-            if target["account_names"] != fragment["account_names"] and not same_proof:
+            if target["account_names"] != fragment["account_names"] and not same_proof and not equivalent:
                 item.reasons.add("identity_conflict")
-            if not same_proof:
+            if not identical_header and not equivalent:
                 # Repeated physical headers are permitted only when their actual
                 # identity strings agree; changed holder/account/cycle is conflict.
-                for quote_name in ("bank_quote", "account_quote", "holder_quote", "period_quote"):
+                for quote_name in HEADER_QUOTES:
                     if target[quote_name]["text"] != fragment[quote_name]["text"]:
                         item.reasons.add("identity_conflict")
             target["source_pages"] = sorted(set(target["source_pages"]) | set(fragment["source_pages"]))

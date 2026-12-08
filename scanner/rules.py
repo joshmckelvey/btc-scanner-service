@@ -286,6 +286,9 @@ def decide(months: list[MonthResult], today: dt.date, name_candidates: list[str]
     if len(readable) < MIN_MONTHS_PRESENT:
         items = [f"{month_label(m)} statement" for m in missing]
         return Decision("MISSING_ITEMS", "REVIEW", "Missing statements: " + ", ".join(items), missing_items=items, detail=d)
+    if unreadable_files:
+        d["source_reader_incomplete"] = True
+        return Decision("REVIEW", "REVIEW", "A supplied file could not be fully read; its contents need a person to verify them.", detail=d)
     if any(r.financial_reconciled is False or getattr(r, "incomplete", False) or
            any("incomplete" in note.lower() and note != "daily balances incomplete/unknown; negative-day coverage unverified" for note in r.notes) or
            ("read by AI reader" in r.notes and r.financial_reconciled is not True) for r in readable.values()):

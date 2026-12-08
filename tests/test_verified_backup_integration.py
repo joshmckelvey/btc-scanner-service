@@ -160,5 +160,51 @@ def test_health_exposes_only_backup_readiness(isolated,monkeypatch):
     from scanner import api
     health=api.health()
     assert health['verified_backup'] is True
-    assert health['version']=='svc-2.6.0'
+    assert health['version']=='svc-2.6.1'
     assert not any('key' in name.lower() or 'secret' in name.lower() for name in health)
+
+
+@pytest.mark.parametrize('problem', ['unreadable', 'page_budget', 'reader_timeout', 'unrecognized'])
+def test_complete_months_do_not_hide_unread_extra_original(isolated, monkeypatch, problem):
+    """Good required months don't prove the contents of a fourth unknown file."""
+    files = [(f'{month}.pdf', b'%PDF-' + month.encode())
+             for month in ('2026-09', '2026-10', '2026-11')]
+    files.append(('extra.pdf', b'%PDF-unknown-extra'))
+    original = extract.read_pdf_pages
+    def read(name, *args):
+        if name != 'extra.pdf':
+            return original(name, *args)
+        if problem == 'unreadable':
+            return [], ['extra.pdf: could not be opened']
+        if problem == 'page_budget':
+            return [], ['extra.pdf: page budget reached']
+        if problem == 'reader_timeout':
+            return [], ['extra.pdf: reader timeout (scan budget exhausted)']
+        return [extract.PageText(name, 1, 'Unrecognized original document')], []
+    monkeypatch.setattr(extract, 'read_pdf_pages', read)
+    monkeypatch.setattr(extract, 'read_cover_summary_file', lambda pages, names:
+        [strong(pages[0].file, pages[0].file[:-4])] if pages and pages[0].file != 'extra.pdf' else None)
+    monkeypatch.setattr(extract, 'split_statements', lambda pages: [])
+    monkeypatch.setattr(verified_backup, 'read_files', lambda *args, **kwargs:
+        ([], ['Verified AI backup: file requires review'], {'partial': True}))
+    result = service.run_scan(files, business_name='Fictional Example LLC',
+                              today=dt.date(2026,12,8), test=True)
+    assert result['months_found'] == ['2026-09','2026-10','2026-11']
+    assert result['status'] == 'REVIEW'
+    assert result['next_screen'] == 'review'
+    assert result['is_test'] is True
+
+
+def test_extra_exact_duplicate_bytes_do_not_block_complete_pack(isolated, monkeypatch):
+    files = [(f'{month}.pdf', b'%PDF-' + month.encode())
+             for month in ('2026-09', '2026-10', '2026-11')]
+    files.append(('duplicate.pdf', files[-1][1]))
+    monkeypatch.setattr(extract, 'read_cover_summary_file', lambda pages, names:
+        [strong(pages[0].file, pages[0].file[:-4])])
+    forbidden = Mock(side_effect=AssertionError('native duplicate must not call AI'))
+    monkeypatch.setattr(verified_backup, 'read_files', forbidden)
+    result = service.run_scan(files, business_name='Fictional Example LLC',
+                              today=dt.date(2026,12,8), test=True)
+    assert result['status'] == 'PASS'
+    assert len(result['months']) == 3
+    assert not forbidden.called

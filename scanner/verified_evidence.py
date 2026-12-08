@@ -93,9 +93,10 @@ _MONTHS = {name.casefold(): i for i, name in enumerate(_MONTH_NAMES, 1)}
 _MONTHS.update({name[:3].casefold(): i for i, name in enumerate(_MONTH_NAMES, 1)})
 _MONTHS["sept"] = 9
 _NAMED_MONTH = "(?:" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\.?"
-_DATE = rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}(?:/\d{{4}}|/\d{{2}})?|{_NAMED_MONTH}\s+\d{{1,2}}(?:,?\s+\d{{4}})?)"
+_DATE = rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}(?:/\d{{4}}|/\d{{2}})?|{_NAMED_MONTH}\s*\d{{1,2}}(?:(?:,\s*|\s+)\d{{4}})?)"
 _DATE_RE = re.compile(rf"(?<![\w/\d-])({_DATE})(?![\w/\d-])", re.I)
 _PAIR_RE = re.compile(rf"(?<![\w/\d-])(?P<date>{_DATE})\s*(?:[|:]\s*|(?:ending\s+|ledger\s+)?balance\s*:?\s*)?(?P<money>{_MONEY})(?![\w.,\d-])", re.I)
+_SHARED_MONTH_RANGE_RE = re.compile(rf"(?:Statement\s+Period\s*:?\s*)?({_NAMED_MONTH})\s*(\d{{1,2}})\s*[-–—]\s*(\d{{1,2}})\s*,\s*(\d{{4}})", re.I)
 
 
 def _printed_date(token, start, end):
@@ -117,7 +118,7 @@ def _printed_date(token, start, end):
             _require(len(choices) == 1, "date_not_in_period")
             day = choices[0]
         else:
-            match = re.fullmatch(rf"({_NAMED_MONTH})\s+(\d{{1,2}})(?:,?\s+(\d{{4}}))?", token, re.I)
+            match = re.fullmatch(rf"({_NAMED_MONTH})\s*(\d{{1,2}})(?:(?:,\s*|\s+)(\d{{4}}))?", token, re.I)
             _require(match is not None, "invalid_printed_date")
             month = _MONTHS[match[1].rstrip(".").casefold()]
             years = [int(match[3])] if match[3] else sorted({start.year, end.year})
@@ -264,11 +265,17 @@ def _identity(statement, pages, allowed, start, end):
     _, account_text = _quote(statement.get("account_quote"), pages, allowed)
     _require(_account_ids(account_text) == {last4}, "account_not_in_quote")
     _, period_text = _quote(statement.get("period_quote"), pages, allowed)
-    dates = list(_DATE_RE.finditer(period_text))
-    _require(len(dates) == 2, "period_not_in_quote")
-    _require([_printed_date(m[1], start, end) for m in dates] == [start, end], "period_not_in_quote")
-    separator = period_text[dates[0].end():dates[1].start()].strip()
-    _require(re.fullmatch(r"(?:through|thru|to|[-–—])", separator, re.I) is not None and not _MONEY_RE.search(period_text), "period_not_printed_range")
+    shared = _SHARED_MONTH_RANGE_RE.fullmatch(period_text)
+    if shared:
+        # Both endpoint day numbers and their shared month/year are literal.
+        endpoints = [_printed_date(f"{shared[1]} {shared[i]}, {shared[4]}", start, end) for i in (2, 3)]
+        _require(endpoints == [start, end], "period_not_in_quote")
+    else:
+        dates = list(_DATE_RE.finditer(period_text))
+        _require(len(dates) == 2, "period_not_in_quote")
+        _require([_printed_date(m[1], start, end) for m in dates] == [start, end], "period_not_in_quote")
+        separator = period_text[dates[0].end():dates[1].start()].strip()
+        _require(re.fullmatch(r"(?:through|thru|to|[-–—])", separator, re.I) is not None and not _MONEY_RE.search(period_text), "period_not_printed_range")
     _require(not _BAD_IDENTITY.search(period_text), "period_not_in_quote")
     # Classification comes from the verified holder strings and actual named
     # product only. A transaction payee or an AI account_type cannot supply it.
@@ -449,6 +456,9 @@ def _daily_original(scoped, start, end):
                     continue
                 dates = list(_DATE_RE.finditer(line))
                 if not dates:
+                    # Unknown financial rows must not disappear before the
+                    # exact supplied/original equality and carry-forward proof.
+                    _require(not (_MONEY_RE.search(line) or re.search(r"[$€£]|\d[.,]\d", line)), "malformed_daily_table")
                     continue
                 if _DATE_RE.fullmatch(line):
                     pending = line
@@ -543,6 +553,7 @@ def _ledger_original(scoped, start, end):
         for span in scoped[page]:
             active = None
             heading = None
+            amount_before_description = False
             for index, raw in enumerate(span.splitlines()):
                 line = _ws(raw)
                 if not line:
@@ -550,9 +561,14 @@ def _ledger_original(scoped, start, end):
                 direction = _direction_heading(line)
                 if direction:
                     active, heading = direction, line
+                    amount_before_description = False
                     continue
                 if _DAILY_HEADER.fullmatch(line) or _STOP.fullmatch(line):
                     active, heading = None, None
+                    amount_before_description = False
+                    continue
+                if re.fullmatch(r"Date Amount Description", line, re.I):
+                    amount_before_description = active is not None
                     continue
                 dates = list(_DATE_RE.finditer(line))
                 if not dates or dates[0].start() != 0:
@@ -562,7 +578,12 @@ def _ledger_original(scoped, start, end):
                 inline = inline_match[1].casefold() if inline_match else None
                 if active is None and inline is None:
                     continue
-                _require(len(dates) == 1 and len(money) == 1 and money[0].end() == len(line), "ambiguous_transaction_row")
+                _require(len(dates) == 1 and len(money) == 1, "ambiguous_transaction_row")
+                if amount_before_description:
+                    _require(not inline and bool(re.fullmatch(r"\s+", line[dates[0].end():money[0].start()]))
+                             and bool(re.fullmatch(r"\s+\S.*", line[money[0].end():])), "ambiguous_transaction_row")
+                else:
+                    _require(money[0].end() == len(line), "ambiguous_transaction_row")
                 _require(not inline or active is None or inline == active, "transaction_direction_conflict")
                 direction = inline or active
                 amount = _token_cents(money[0][1])

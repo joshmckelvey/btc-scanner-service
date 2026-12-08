@@ -1,1 +1,1 @@
-VERSION = "svc-2.6.0"
+VERSION = "svc-2.6.1"

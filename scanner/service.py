@@ -31,7 +31,7 @@ def peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
 
-def _safety(dec, months):
+def _safety(dec, months, notes=()):
     """Neither PASS nor FAIL can be based on weak AI financial evidence."""
     if dec.status not in ("PASS", "FAIL"):
         return dec
@@ -41,7 +41,9 @@ def _safety(dec, months):
     shaky = [m for m in used if "read by AI reader" in m.notes and (m.confidence < 0.9 or m.financial_reconciled is not True)]
     avg = dec.detail.get("avg_monthly_deposits")
     reason = None
-    if shaky:
+    if any(note.startswith("Reader coverage incomplete: ") for note in notes):
+        reason = "not all supplied pages could be read within the reader limits"
+    elif shaky:
         reason = "AI-read numbers did not reconcile with the printed balances"
     elif dec.outcome == "DNQ_LOW_REV" and avg is not None and avg < 1000:
         reason = f"average ${avg:,.0f} looks implausibly low for a business"
@@ -163,7 +165,7 @@ def run_scan(files: list[tuple[str, bytes]], application_id: str = "", business_
         dec = decide(months, today, names, unreadable, found)
         uploaded = sorted({m.month for m in months if m.gross_deposits is not None and m.confidence >= 0.6})
         dec.detail["months_uploaded"] = uploaded
-        dec = _safety(dec, months)
+        dec = _safety(dec, months, notes)
     except Exception as e:  # never raise to the site: fall back to REVIEW
         return review_result(application_id, test, "Scanner error; saved for manual review.", type(e).__name__,
                              elapsed_ms=int((time.time() - t0) * 1000))
