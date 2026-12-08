@@ -20,6 +20,7 @@ from .bank_daily import gulf_daily  # noqa: E402
 from .native_account_summary import read_account_summary_file  # noqa: E402
 from .native_category_activity import read_category_activity_file  # noqa: E402
 from .native_chase import read_account_summary_file as read_chase_file  # noqa: E402
+from .native_cover_summary import read_cover_summary_file  # noqa: E402
 
 MAX_PAGES_PER_FILE = 80
 MAX_PAGES_TOTAL = 240
@@ -1076,7 +1077,9 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
         notes += n
         native = read_account_summary_file(p, name_candidates)
         if native is None:
-            native = read_category_activity_file(p, name_candidates)
+            native = read_cover_summary_file(p, name_candidates)
+            if native is None:
+                native = read_category_activity_file(p, name_candidates)
             if native is None:
                 native = read_chase_file(p, name_candidates)
             if native is not None:
