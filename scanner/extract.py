@@ -1038,7 +1038,7 @@ def _merge_record(results: list[MonthResult], incoming: MonthResult) -> None:
 
 
 def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_fn=None, progress=None):
-    from . import llm, vision
+    from . import llm, vision, verified_backup
     unique, seen = [], set()
     for name, data in files:
         digest = hashlib.sha256(data).digest()
@@ -1144,7 +1144,53 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
         notes.append(f"{name}: failed secondary card-as-account reading ignored; printed account summaries identify deposit accounts")
         return True
 
-    if llm.enabled():
+    usage = None
+    backup_on = verified_backup.enabled()
+    if backup_on:
+        duplicate_names = {name for name, count in Counter(name for name, _ in files).items() if count > 1}
+        selected = [(name, data) for name, data in weak_files() if name not in duplicate_names]
+        if duplicate_names:
+            notes.append("Verified AI backup needs unique source filenames; ambiguous originals retained for human review")
+        if selected:
+            try:
+                check()
+                source_text = {name: {p.page: p.text for p in pages if p.file == name}
+                               for name, _ in selected}
+                recovered, backup_notes, usage = verified_backup.read_files(
+                    selected, name_candidates, page_texts=source_text)
+                notes += backup_notes
+                selected_names = {name for name, _ in selected}
+                by_source = {}
+                rejected_sources = set()
+                for row in recovered:
+                    if (row.source_file in selected_names and _reader_strong(row)
+                            and row.confidence >= .9 and row.financial_reconciled is True
+                            and row.activity_verified is True
+                            and "read by verified AI backup" in row.notes):
+                        by_source.setdefault(row.source_file, []).append(row)
+                    elif row.source_file in selected_names:
+                        rejected_sources.add(row.source_file)
+                for name in rejected_sources:
+                    by_source.pop(name, None)
+                for name, rows in by_source.items():
+                    # Only independently verified complete-file evidence replaces
+                    # a weak interpretation. Other files and terminal structural
+                    # conflicts remain untouched, including real multi-accounts.
+                    results[:] = [row for row in results if row.source_file != name]
+                    source_results[name] = list(rows)
+                    for row in rows:
+                        _merge_record(results, row)
+                    unreadable_files.discard(name)
+                if progress is not None:
+                    progress(results, notes, len(unreadable_files), found_statement or bool(results), usage)
+            except TimeoutError:
+                notes.append("Verified AI backup timeout; saved evidence needs human review")
+            except Exception:
+                notes.append("Verified AI backup reader failed; saved evidence needs human review")
+
+    # One optional reader owns the remaining budget; never spend it on two
+    # broad readers before the verified backup or retry an uncertain request.
+    if not backup_on and llm.enabled():
         for name, _ in weak_files():
             try:
                 check()
@@ -1168,8 +1214,7 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
                 break
             except Exception:
                 notes.append(f"{name}: LLM fallback failed")
-    usage = None
-    if vision.enabled():
+    if not backup_on and vision.enabled():
         selected = weak_files()
         if selected:
             try:

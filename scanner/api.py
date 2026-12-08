@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 
 from . import VERSION
 from .service import run_scan, review_result, OCR
-from . import vision
+from . import vision, verified_backup
 
 app = FastAPI(title="BTC statement scanner", version=VERSION)
 API_KEY = os.environ.get("SCANNER_API_KEY", "")
@@ -51,7 +51,9 @@ def _gc():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": VERSION, "ocr": OCR is not None, "ai_reader": vision.enabled(), "model": vision.MODEL() if vision.enabled() else None}
+    return {"ok": True, "version": VERSION, "ocr": OCR is not None,
+            "ai_reader": vision.enabled(), "model": vision.MODEL() if vision.enabled() else None,
+            "verified_backup": verified_backup.enabled()}
 
 
 def _reserve() -> bool:
