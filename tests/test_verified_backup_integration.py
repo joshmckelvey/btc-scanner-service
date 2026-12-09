@@ -160,7 +160,7 @@ def test_health_exposes_only_backup_readiness(isolated,monkeypatch):
     from scanner import api
     health=api.health()
     assert health['verified_backup'] is True
-    assert health['version']=='svc-2.6.1'
+    assert health['version']=='svc-2.7.0'
     assert not any('key' in name.lower() or 'secret' in name.lower() for name in health)
 
 

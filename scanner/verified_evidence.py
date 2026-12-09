@@ -20,6 +20,12 @@ debit_count, credit_count_quote, debit_count_quote). It requires bank-printed
 direction counts, unique complete original row occurrences, verified direction
 headings or explicit row direction, and exact credit/debit/ending cents. A
 complete printed daily proof is preferred and does not depend on ledger claims.
+
+An optional transaction_evidence.basis == 'printed_running' instead requires
+an independently parsed, explicitly headed dated ledger with signed amounts,
+every running balance, and dated opening/closing boundaries. Its account scope
+must be explicit on each financial page. Unsupported layouts fail closed; short
+account lifetimes cannot be represented as complete full-cycle EOD evidence.
 """
 from __future__ import annotations
 
@@ -680,6 +686,224 @@ def _ledger(statement, pages, scoped, start, end, begin, ending, credits, debits
     return sum(amount < 0 for amount in daily.values()), len(verified), sorted(ev_pages), False
 
 
+# Deliberately separate from the daily/count parsers: these column positions and
+# two-money rows do not relax either established proof protocol. This is a small
+# recognized text grammar, not OCR, an institution alias list, or an AI claim.
+_RUN_DATE = rf"(?:\d{{2}}-\d{{2}}|{_DATE})"
+_RUN_MONEY = rf"(?:\(\s*\$?\s*{_NUMBER}\s*\)|-\s*\$?\s*{_NUMBER}|\$\s*-\s*{_NUMBER}|\+\s*\$?\s*{_NUMBER}|\$?\s*{_NUMBER}(?:\s*-)?)"
+_RUN_COLUMNS = re.compile(r"Date (?:Description|Transaction Detail) (?:Signed )?Amount (?:Running )?Balance", re.I)
+_RUN_BOUNDARY = re.compile(rf"(?P<date>{_RUN_DATE})\s+(?P<label>Beginning|Opening|Ending|Closing) Balance\s+(?P<balance>{_RUN_MONEY})", re.I)
+_RUN_ROW = re.compile(rf"(?P<date>{_RUN_DATE})\s+(?P<description>.+?)\s+(?P<amount>{_RUN_MONEY})\s+(?P<balance>{_RUN_MONEY})", re.I)
+_RUN_DATED = re.compile(rf"^(?:{_RUN_DATE})(?=\s|$)", re.I)
+
+
+def _running_date(token, start, end):
+    if re.fullmatch(r"\d{2}-\d{2}", token):
+        token = token.replace("-", "/")
+    return _printed_date(token, start, end)
+
+
+def _running_cents(token):
+    return _token_cents(token.lstrip("+ "))
+
+
+def _running_period(line, start, end):
+    printed = list(_DATE_RE.finditer(line))
+    try:
+        valid = (len(printed) == 2 and
+                 [_printed_date(m[1], start, end) for m in printed] == [start, end]
+                 and not _MONEY_RE.search(line))
+    except _Reject:
+        valid = False
+    _require(valid, "running_period_conflict")
+
+
+def _running_scopes(statement, pages, start, end):
+    """Inspect ALL supplied physical pages, not an AI-selected financial subset.
+
+    This stricter grammar requires an explicit account-number marker on each
+    financial page. Generic unnumbered disclosure pages may be outside a scope.
+    No carry of account identity across an ambiguous page boundary is allowed.
+    """
+    scoped = {}
+    claimed = set(statement["source_pages"])
+    for page, text in sorted(pages.items()):
+        # The existing general quote grammar also recognizes masked references.
+        # Here only a complete explicit account-number header can start a block;
+        # a reference embedded in a payee row must never move that row's scope.
+        for raw in text.splitlines():
+            line = _ws(raw)
+            if _account_ids(line):
+                _require(_ACCOUNT_LINE.fullmatch(line) is not None, "running_ambiguous_account_marker")
+        spans, marked = _scopes(text, statement["last4"])
+        # _scopes intentionally starts at the account marker. Its excluded page
+        # prefix must not contain transactions that this alternate proof misses.
+        for raw in text.splitlines() if marked else ():
+            if _account_ids(raw):
+                break
+            line = _ws(raw)
+            if re.match(r"Statement Period\b", line, re.I):
+                _running_period(line, start, end)
+                continue
+            _require(not (_RUN_DATED.match(line) or _MONEY_RE.search(line)
+                          or _RUN_COLUMNS.fullmatch(line)
+                          or re.search(r"[$€£]|\d[.,]\d", line)), "running_unscoped_financial_prefix")
+        if not marked:
+            financial = any(_RUN_DATED.match(_ws(line)) or _MONEY_RE.search(line)
+                            or _RUN_COLUMNS.fullmatch(_ws(line))
+                            or re.search(r"[$€£]|\d[.,]\d", line) for line in text.splitlines())
+            _require(not financial, "running_account_scope_missing")
+            continue
+        if spans:
+            _require(page in claimed, "running_source_page_omitted")
+            scoped[page] = spans
+    _require(bool(scoped), "running_account_scope_missing")
+    return scoped
+
+
+def parse_running_ledger(scoped, start, end):
+    """Pure exhaustive parser for recognized account-scoped physical text spans.
+
+    Rows preserve source page, ordinal occurrence, normalized complete row,
+    date, signed integer cents and printed running cents. Boundaries retain
+    their actual dates. Nothing before an opening date is synthesized as zero.
+    Unknown financial lines, wraps, missing per-page columns and second ledger
+    sections are unsupported, never skipped. The caller validates identity,
+    complete original pages, scope, summary and all AI row occurrences.
+    """
+    rows, table_pages = [], set()
+    opening = closing = None
+    for page in sorted(scoped):
+        for span in scoped[page]:
+            columns = False
+            for ordinal, raw in enumerate(span.splitlines()):
+                line = _ws(raw)
+                if not line:
+                    continue
+                if _RUN_COLUMNS.fullmatch(line):
+                    _require(closing is None, "running_second_ledger_section")
+                    columns = True
+                    table_pages.add(page)
+                    continue
+                boundary = _RUN_BOUNDARY.fullmatch(line)
+                if boundary:
+                    _require(columns, "running_columns_missing")
+                    value = (_running_date(boundary["date"], start, end),
+                             _running_cents(boundary["balance"]))
+                    if boundary["label"].casefold() in ("beginning", "opening"):
+                        _require(opening is None and not rows and closing is None, "running_boundary_conflict")
+                        opening = value
+                    else:
+                        _require(opening is not None and closing is None, "running_boundary_conflict")
+                        closing = value
+                    table_pages.add(page)
+                    continue
+                if _RUN_DATED.match(line):
+                    _require(columns and opening is not None and closing is None, "running_row_outside_boundaries")
+                    match = _RUN_ROW.fullmatch(line)
+                    _require(match is not None, "malformed_running_row")
+                    description = match["description"]
+                    _require(not (_MONEY_RE.search(description) or _DATE_RE.search(description)
+                                  or re.search(r"[$€£]|[+\-()]$", description)), "ambiguous_running_row")
+                    day = _running_date(match["date"], start, end)
+                    amount = _running_cents(match["amount"])
+                    _require(amount != 0, "running_zero_amount_unsupported")
+                    rows.append({"page": page, "occurrence": (page, ordinal, span),
+                                 "quote": line, "date": day, "amount": amount,
+                                 "direction": "credit" if amount > 0 else "debit",
+                                 "balance": _running_cents(match["balance"])})
+                    table_pages.add(page)
+                    continue
+                # Only explicit, independently parsed structural rows may be
+                # skipped, even outside the table. A second section containing
+                # monetary activity cannot disappear from this proof.
+                counts = any(_printed_counts(line, side) for side in ("credit", "debit"))
+                if counts:
+                    continue
+                if _account_ids(line):
+                    _require(not _MONEY_RE.search(line), "malformed_running_row")
+                    continue
+                if _PAGE_FOOTER.fullmatch(line):
+                    continue
+                if re.match(r"Statement Period\b", line, re.I):
+                    _running_period(line, start, end)
+                    continue
+                if list(_summary_pairs(line)):
+                    _require(opening is None or closing is not None, "running_unexpected_summary")
+                    continue
+                financial = (_MONEY_RE.search(line) or _DATE_RE.search(line)
+                             or re.search(r"[$€£]|\d[.,]\d", line))
+                _require(not financial, "running_unrecognized_financial_row")
+                _require(opening is None or closing is not None, "running_unrecognized_ledger_line")
+    _require(opening is not None and closing is not None, "running_boundaries_missing")
+    _require(opening[0] <= closing[0], "running_boundary_conflict")
+    return {"rows": rows, "source_pages": table_pages, "opening": opening, "closing": closing}
+
+
+def _running_ledger(statement, pages, start, end, begin, ending, credits, debits):
+    evidence = statement["transaction_evidence"]
+    _require(evidence.get("all_rows_extracted") is True, "incomplete_transaction_extraction")
+    scoped = _running_scopes(statement, pages, start, end)
+    parsed = parse_running_ledger(scoped, start, end)
+    ev_pages = _pages(evidence.get("source_pages"), set(scoped), "invalid_transaction_pages")
+    _require(ev_pages == parsed["source_pages"], "running_source_pages_incomplete")
+    # A full-cycle MonthResult has no way to express days before account opening
+    # or after closure. Preserve the printed dates and refuse that false claim.
+    _require(parsed["opening"][0] == start, "running_opening_date_not_cycle_start")
+    _require(parsed["closing"][0] == end, "running_closing_date_not_cycle_end")
+    _require(parsed["opening"][1] == begin and parsed["closing"][1] == ending,
+             "running_boundary_summary_conflict")
+    original = parsed["rows"]
+    rows = statement.get("transaction_rows")
+    _require(isinstance(rows, list), "invalid_transaction_rows")
+    consumed = set()
+    for row in rows:
+        page, quote = _row_quote(row, pages, ev_pages)
+        day = _iso(row.get("date"), "invalid_transaction_date")
+        amount = _cents(row.get("amount"))
+        _require("running_balance" in row, "running_balance_missing")
+        balance = _cents(row["running_balance"])
+        direction = row.get("direction")
+        choices = [index for index, item in enumerate(original) if index not in consumed and
+                   (page, quote, day, amount, direction, balance) ==
+                   (item["page"], item["quote"], item["date"], item["amount"], item["direction"], item["balance"])]
+        _require(bool(choices), "running_not_unique_printed_row")
+        if row.get("direction_quote") is not None:
+            _, proof = _quote(row["direction_quote"], pages, {page})
+            _require(proof == quote, "running_direction_quote_invalid")
+        consumed.add(choices[0])
+    _require(len(consumed) == len(original), "running_rows_omitted")
+    current, last_day, net = begin, start, {}
+    for item in original:
+        _require(last_day <= item["date"] <= end, "running_dates_out_of_order")
+        current += item["amount"]
+        _require(current == item["balance"], "running_balance_mismatch")
+        last_day = item["date"]
+        net[last_day] = net.get(last_day, 0) + item["amount"]
+    _require(current == ending, "running_ending_mismatch")
+    count_fields = ("credit_count", "debit_count", "credit_count_quote", "debit_count_quote")
+    has_counts = any(key in evidence for key in count_fields)
+    for side, total in (("credit", credits), ("debit", debits)):
+        amounts = [abs(item["amount"]) for item in original if item["direction"] == side]
+        _require(sum(amounts) == total, "running_transaction_sum_mismatch")
+        if has_counts:
+            _count_quote(evidence.get(side + "_count_quote"), evidence.get(side + "_count"), side, pages, scoped)
+            _require(evidence[side + "_count"] == len(amounts), "transaction_count_mismatch")
+        observed = set()
+        for spans in scoped.values():
+            for span in spans:
+                for line in span.splitlines():
+                    observed.update(_printed_counts(_ws(line), side))
+        _require(not observed or observed == {len(amounts)}, "printed_transaction_count_conflict")
+    current, negative = begin, 0
+    for offset in range((end - start).days + 1):
+        day = start + dt.timedelta(days=offset)
+        current += net.get(day, 0)
+        negative += current < 0
+    _require(current == ending, "running_ending_mismatch")
+    return negative, len(original), sorted(ev_pages), False
+
+
 def verify_source(evidence: dict, page_texts: dict[int, str], names: list[str],
                   source: str, total_pages: int) -> tuple[list[MonthResult], list[str]]:
     """Return separate verified account/cycle rows, or [], sanitized reason codes.
@@ -743,8 +967,14 @@ def verify_source(evidence: dict, page_texts: dict[int, str], names: list[str],
                 except _Reject as daily_error:
                     eligible = {"invalid_balance_evidence", "missing_daily_balances", "daily_dates_incomplete_without_carry_forward"}
                     _require(str(daily_error) in eligible and isinstance(statement.get("transaction_evidence"), dict), str(daily_error))
-                    negative, printed_count, daily_pages, carry = _ledger(statement, page_texts, scoped, start, end, begin, ending, credits, debits)
-                    proof_basis = "printed-count transaction"
+                    basis = statement["transaction_evidence"].get("basis")
+                    if basis == "printed_running":
+                        negative, printed_count, daily_pages, carry = _running_ledger(statement, page_texts, start, end, begin, ending, credits, debits)
+                        proof_basis = "printed-running transaction"
+                    else:
+                        _require(basis in (None, "printed_counts"), "unsupported_transaction_basis")
+                        negative, printed_count, daily_pages, carry = _ledger(statement, page_texts, scoped, start, end, begin, ending, credits, debits)
+                        proof_basis = "printed-count transaction"
                 mid = start + (end - start) / 2
                 notes = ["read by verified AI backup",
                          f"all physical source pages verified: {total_pages}/{total_pages}",

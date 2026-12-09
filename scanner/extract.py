@@ -18,6 +18,8 @@ from .budget import check, ScanDeadline  # noqa: E402
 from .printed_summary import texas_gulf_summary, wells_combined_summaries  # noqa: E402
 from .bank_daily import gulf_daily  # noqa: E402
 from .native_account_summary import read_account_summary_file  # noqa: E402
+from .source_ledger import read_source_ledger_file  # noqa: E402
+from .counted_source import read_counted_source_file  # noqa: E402
 from .native_category_activity import read_category_activity_file  # noqa: E402
 from .native_chase import read_account_summary_file as read_chase_file  # noqa: E402
 from .native_cover_summary import read_cover_summary_file  # noqa: E402
@@ -944,6 +946,10 @@ def _record_rank(r: MonthResult):
 def _same_statement(a: MonthResult, b: MonthResult) -> bool:
     if a.month != b.month or (a.last4 and b.last4 and a.last4 != b.last4):
         return False
+    a_key = getattr(a, "native_source_ledger_evidence", {}).get("account_key")
+    b_key = getattr(b, "native_source_ledger_evidence", {}).get("account_key")
+    if a_key and b_key and a_key != b_key:
+        return False
     if a.bank and b.bank and bank_identity(a.bank) != bank_identity(b.bank):
         return False
     for key in ("period_start", "period_end"):
@@ -1079,24 +1085,28 @@ def scan_files(files: list[tuple[str, bytes]], name_candidates: list[str], ocr_f
         notes += n
         native = read_account_summary_file(p, name_candidates)
         if native is None:
-            native = read_cover_summary_file(p, name_candidates)
+            native = read_source_ledger_file(p, name_candidates)
+            if native is None:
+                native = read_counted_source_file(p, name_candidates)
+            if native is None:
+                native = read_cover_summary_file(p, name_candidates)
             if native is None:
                 native = read_category_activity_file(p, name_candidates)
             if native is None:
                 native = read_chase_file(p, name_candidates)
             if native is None:
                 native = read_counted_cycle_file(p, name_candidates)
-            if native is not None:
-                terminal_native_files.add(name)
-                if not native:
-                    native = [MonthResult(month="", gross_deposits=None, source_file=name,
-                        notes=["review conflict: recognized native file has no complete statement"])]
-                complete = name not in limited_files and all(
-                    _reader_strong(row) and row.financial_reconciled is True and row.activity_verified
-                    and row.confidence >= .9 for row in native)
-                for row in native:
-                    row.native_periods_complete = complete
-                    row.native_terminal_conflict = not complete
+        if native is not None:
+            terminal_native_files.add(name)
+            if not native:
+                native = [MonthResult(month="", gross_deposits=None, source_file=name,
+                    notes=["review conflict: recognized native file has no complete statement"])]
+            complete = name not in limited_files and all(
+                _reader_strong(row) and row.financial_reconciled is True and row.activity_verified
+                and row.confidence >= .9 and row.source_file == name for row in native)
+            for row in native:
+                row.native_periods_complete = complete
+                row.native_terminal_conflict = not complete
         sts = split_statements(p) if native is None else []
         found_statement = found_statement or bool(sts) or bool(native)
         # Analyze the bounded text just read now, so a later OCR/provider timeout

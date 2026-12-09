@@ -107,6 +107,8 @@ def next_screen(dec, notes=()):
     if o == "DNQ_NEG_DAYS":
         return "negative_days", ("Unfortunately, we can't help you right now. Your statements show an average of more than 15 "
                                  "negative-balance days per month. The average must be no more than 15.")
+    if d.get("native_reader_incomplete"):
+        return "review", "Thank you, we received your documents. A team member will review them and follow up."
     reader_failed = any(any(word in str(note).lower() for word in ("timeout", "deadline", "ocr off", "ocr unavailable", "reader failed")) for note in notes)
     if reader_failed and not d.get("months_found"):
         return "review", "Thank you, we received your documents. A team member will review them and follow up."
